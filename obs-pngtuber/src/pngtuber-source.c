@@ -1116,6 +1116,36 @@ static void fill_parent_list(obs_property_t *p, int self_idx, const char *const 
 	}
 }
 
+static void refresh_layer_labels(obs_properties_t *props, obs_data_t *settings)
+{
+	char key[64], label[320];
+	const char *paths[MAX_LAYERS] = {0};
+
+	for (int j = 0; j < MAX_LAYERS; j++) {
+		layer_key(key, sizeof(key), j, "file");
+		paths[j] = obs_data_get_string(settings, key);
+	}
+
+	for (int j = 0; j < MAX_LAYERS; j++) {
+		layer_key(key, sizeof(key), j, NULL);
+		obs_property_t *grp = obs_properties_get(props, key);
+		if (grp) {
+			format_layer_label(label, sizeof(label), j, paths[j]);
+			obs_property_set_description(grp, label);
+		}
+
+		layer_key(key, sizeof(key), j, "parent");
+		obs_property_t *plist = obs_properties_get(props, key);
+		if (plist)
+			fill_parent_list(plist, j, paths);
+
+		layer_key(key, sizeof(key), j, "copy_to");
+		obs_property_t *clist = obs_properties_get(props, key);
+		if (clist)
+			fill_parent_list(clist, j, paths);
+	}
+}
+
 static bool on_layer_file_modified(obs_properties_t *props, obs_property_t *property, obs_data_t *settings)
 {
 	if (!props || !property || !settings)
@@ -1142,19 +1172,82 @@ static bool on_layer_file_modified(obs_properties_t *props, obs_property_t *prop
 	if (old_desc && strcmp(old_desc, label) == 0)
 		return false;
 
-	obs_property_set_description(grp, label);
+	refresh_layer_labels(props, settings);
+	return true;
+}
 
-	const char *paths[MAX_LAYERS] = {0};
-	for (int j = 0; j < MAX_LAYERS; j++) {
-		layer_key(key, sizeof(key), j, "file");
-		paths[j] = obs_data_get_string(settings, key);
+static bool on_copy_layer_clicked(obs_properties_t *props, obs_property_t *property, void *data)
+{
+	struct pngtuber *ctx = data;
+	if (!ctx || !ctx->source || !property)
+		return false;
+
+	const char *name = obs_property_name(property);
+	if (!name || strncmp(name, "layer", 5) != 0)
+		return false;
+
+	int src = atoi(name + 5) - 1;
+	if (src < 0 || src >= MAX_LAYERS)
+		return false;
+
+	obs_data_t *settings = obs_source_get_settings(ctx->source);
+	if (!settings)
+		return false;
+
+	char key_copy[64];
+	layer_key(key_copy, sizeof(key_copy), src, "copy_to");
+	int dst = (int)obs_data_get_int(settings, key_copy) - 1;
+	if (dst < 0 || dst >= MAX_LAYERS || dst == src) {
+		obs_data_release(settings);
+		return false;
 	}
-	for (int j = 0; j < MAX_LAYERS; j++) {
-		layer_key(key, sizeof(key), j, "parent");
-		obs_property_t *plist = obs_properties_get(props, key);
-		if (plist)
-			fill_parent_list(plist, j, paths);
+
+	char sk[64], dk[64];
+
+	/* Вмикаємо цільовий шар */
+	layer_key(dk, sizeof(dk), dst, NULL);
+	obs_data_set_bool(settings, dk, true);
+
+	/* Файл копіюємо лише якщо у цільового шару ще не вибрана картинка */
+	layer_key(sk, sizeof(sk), src, "file");
+	layer_key(dk, sizeof(dk), dst, "file");
+	const char *dst_file = obs_data_get_string(settings, dk);
+	if (!dst_file || !*dst_file)
+		obs_data_set_string(settings, dk, obs_data_get_string(settings, sk));
+
+	/* Батько (не допускаємо прив'язки до самого себе) */
+	layer_key(sk, sizeof(sk), src, "parent");
+	layer_key(dk, sizeof(dk), dst, "parent");
+	long long parent_val = obs_data_get_int(settings, sk);
+	if (parent_val == dst + 1)
+		parent_val = 0;
+	obs_data_set_int(settings, dk, parent_val);
+
+	static const char *const int_fields[] = {"x", "y", "px", "py", "z", "vis_talk", "vis_blink"};
+	for (size_t f = 0; f < sizeof(int_fields) / sizeof(int_fields[0]); f++) {
+		layer_key(sk, sizeof(sk), src, int_fields[f]);
+		layer_key(dk, sizeof(dk), dst, int_fields[f]);
+		obs_data_set_int(settings, dk, obs_data_get_int(settings, sk));
 	}
+
+	static const char *const dbl_fields[] = {
+		"drag", "xfreq", "xamp", "yfreq", "yamp", "rdrag", "squash", "rmin", "rmax",
+	};
+	for (size_t f = 0; f < sizeof(dbl_fields) / sizeof(dbl_fields[0]); f++) {
+		layer_key(sk, sizeof(sk), src, dbl_fields[f]);
+		layer_key(dk, sizeof(dk), dst, dbl_fields[f]);
+		obs_data_set_double(settings, dk, obs_data_get_double(settings, sk));
+	}
+
+	layer_key(sk, sizeof(sk), src, "ignore_bounce");
+	layer_key(dk, sizeof(dk), dst, "ignore_bounce");
+	obs_data_set_bool(settings, dk, obs_data_get_bool(settings, sk));
+
+	obs_data_set_int(settings, key_copy, 0);
+	obs_source_update(ctx->source, settings);
+	if (props)
+		refresh_layer_labels(props, settings);
+	obs_data_release(settings);
 
 	return true;
 }
@@ -1296,6 +1389,13 @@ static obs_properties_t *pngtuber_properties(void *data)
 		layer_key(key, sizeof(key), i, "rmax");
 		p = obs_properties_add_float_slider(g, key, T("Layer.RotMax"), 0.0, 180.0, 1.0);
 		obs_property_float_set_suffix(p, " °");
+
+		layer_key(key, sizeof(key), i, "copy_to");
+		p = obs_properties_add_list(g, key, T("Layer.CopyTo"), OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
+		fill_parent_list(p, i, paths);
+
+		layer_key(key, sizeof(key), i, "copy_btn");
+		obs_properties_add_button2(g, key, T("Layer.CopyBtn"), on_copy_layer_clicked, NULL);
 
 		layer_key(key, sizeof(key), i, NULL);
 		format_layer_label(label, sizeof(label), i, paths[i]);
