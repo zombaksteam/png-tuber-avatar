@@ -2,6 +2,12 @@
 
 A lightweight native PNGTuber avatar source plugin for OBS Studio (Windows 10/11 x64, single DLL), inspired by PNGTuber-Plus.
 
+![Add PNGTuber Avatar Source](screenshot_1.png)
+
+![PNGTuber Avatar Properties](screenshot_2.png)
+
+![PNGTuber Avatar in OBS Preview](screenshot_3.png)
+
 ## Installation (Prebuilt Release)
 
 1. Download the release archive matching your OBS Studio version (`obs-pngtuber-*-obs32.zip` for OBS 32.x, or `obs-pngtuber-*-obs33.zip` for OBS 33.x) from **Releases**.
