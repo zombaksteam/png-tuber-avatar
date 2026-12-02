@@ -47,7 +47,7 @@ $cmd = @"
 call "$vcvars" >nul || exit /b 1
 cd /d "$build"
 lib /nologo /def:obs.def /machine:x64 /out:obs.lib >nul || exit /b 1
-cl /nologo /O2 /MD /W3 /utf-8 /std:c11 /D_CRT_SECURE_NO_WARNINGS /I"$PSScriptRoot\include" /I"$inc" $src /LD /Fe:obs-pngtuber.dll /link obs.lib || exit /b 1
+cl /nologo /O2 /MD /W3 /utf-8 /std:c11 /D_CRT_SECURE_NO_WARNINGS /I"$PSScriptRoot\include" /I"$inc" $src /LD /Fe:obs-pngtuber.dll /link obs.lib user32.lib comdlg32.lib || exit /b 1
 "@
 Invoke-Bat $cmd
 if ($LASTEXITCODE -ne 0) { throw "Збірка не вдалася" }

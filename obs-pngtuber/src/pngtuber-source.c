@@ -8,6 +8,7 @@
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <commdlg.h>
 
 #include <obs-module.h>
 #include <graphics/image-file.h>
@@ -1249,6 +1250,376 @@ static bool on_copy_layer_clicked(obs_properties_t *props, obs_property_t *prope
 	return true;
 }
 
+#define PTUB_MAGIC 0x42555450u /* "PTUB" (Little-Endian) */
+#define PTUB_VERSION 1u
+#define PTUB_MAX_JSON (16u * 1024u * 1024u)
+#define PTUB_MAX_FILE (256ull * 1024ull * 1024ull)
+
+static wchar_t *utf8_to_wide(const char *s)
+{
+	if (!s || !*s)
+		return NULL;
+	int n = MultiByteToWideChar(CP_UTF8, 0, s, -1, NULL, 0);
+	if (n <= 0)
+		return NULL;
+	wchar_t *w = bmalloc((size_t)n * sizeof(wchar_t));
+	MultiByteToWideChar(CP_UTF8, 0, s, -1, w, n);
+	return w;
+}
+
+static char *wide_to_utf8(const wchar_t *w)
+{
+	if (!w || !*w)
+		return NULL;
+	int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, NULL, 0, NULL, NULL);
+	if (n <= 0)
+		return NULL;
+	char *s = bmalloc((size_t)n);
+	WideCharToMultiByte(CP_UTF8, 0, w, -1, s, n, NULL, NULL);
+	return s;
+}
+
+static void show_msg_utf8(const char *text, UINT flags)
+{
+	wchar_t *w = utf8_to_wide(text);
+	wchar_t *title = utf8_to_wide(T("PNGTuberAvatar"));
+	MessageBoxW(GetActiveWindow(), w ? w : L"Error", title ? title : L"PNGTuber", flags);
+	bfree(w);
+	bfree(title);
+}
+
+static void sanitize_name(const char *src, char *dst, size_t size, const char *fallback)
+{
+	const char *base = path_basename(src);
+	size_t o = 0;
+	if (base) {
+		for (size_t i = 0; base[i] && o + 1 < size; i++) {
+			unsigned char c = (unsigned char)base[i];
+			if (c < 32 || strchr("\\/:*?\"<>|", (char)c))
+				dst[o++] = '_';
+			else
+				dst[o++] = (char)c;
+		}
+	}
+	dst[o] = '\0';
+	if (o == 0 || strcmp(dst, ".") == 0 || strcmp(dst, "..") == 0)
+		snprintf(dst, size, "%s", fallback);
+}
+
+static uint8_t *read_file_utf8(const char *path, size_t *out_size)
+{
+	*out_size = 0;
+	wchar_t *wp = utf8_to_wide(path);
+	if (!wp)
+		return NULL;
+	FILE *f = _wfopen(wp, L"rb");
+	bfree(wp);
+	if (!f)
+		return NULL;
+
+	if (_fseeki64(f, 0, SEEK_END) != 0) {
+		fclose(f);
+		return NULL;
+	}
+	__int64 len = _ftelli64(f);
+	if (len < 0 || (uint64_t)len > PTUB_MAX_FILE || _fseeki64(f, 0, SEEK_SET) != 0) {
+		fclose(f);
+		return NULL;
+	}
+
+	size_t sz = (size_t)len;
+	uint8_t *buf = sz > 0 ? bmalloc(sz) : bmalloc(1);
+	if (sz > 0 && fread(buf, 1, sz, f) != sz) {
+		bfree(buf);
+		fclose(f);
+		return NULL;
+	}
+	fclose(f);
+	*out_size = sz;
+	return buf;
+}
+
+static bool write_file_utf8(const char *path, const void *data, size_t size)
+{
+	wchar_t *wp = utf8_to_wide(path);
+	if (!wp)
+		return false;
+	FILE *f = _wfopen(wp, L"wb");
+	bfree(wp);
+	if (!f)
+		return false;
+	bool ok = (size == 0) || (fwrite(data, 1, size, f) == size);
+	fclose(f);
+	return ok;
+}
+
+static bool on_export_clicked(obs_properties_t *props, obs_property_t *property, void *data)
+{
+	UNUSED_PARAMETER(props);
+	UNUSED_PARAMETER(property);
+	struct pngtuber *ctx = data;
+	if (!ctx || !ctx->source)
+		return false;
+
+	wchar_t path_w[1024] = {0};
+	char clean_src_name[128];
+	sanitize_name(obs_source_get_name(ctx->source), clean_src_name, sizeof(clean_src_name), "avatar");
+	wchar_t *wname = utf8_to_wide(clean_src_name);
+	if (wname) {
+		wcsncpy_s(path_w, 1024, wname, _TRUNCATE);
+		bfree(wname);
+	}
+
+	OPENFILENAMEW ofn = {0};
+	ofn.lStructSize = sizeof(ofn);
+	ofn.hwndOwner = GetActiveWindow();
+	ofn.lpstrFilter = L"PNGTuber Package (*.pngtube)\0*.pngtube\0All Files (*.*)\0*.*\0";
+	ofn.lpstrFile = path_w;
+	ofn.nMaxFile = 1024;
+	ofn.lpstrDefExt = L"pngtube";
+	ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+	if (!GetSaveFileNameW(&ofn))
+		return false;
+
+	obs_data_t *settings = obs_source_get_settings(ctx->source);
+	if (!settings)
+		return false;
+
+	obs_data_t *clean = obs_data_create();
+	obs_data_apply(clean, settings);
+	obs_data_erase(clean, "mic_source");
+
+	struct {
+		int32_t idx;
+		char name[260];
+		uint8_t *data;
+		size_t size;
+	} files[MAX_LAYERS] = {0};
+	uint32_t file_count = 0;
+
+	char key[64];
+	for (int i = 0; i < MAX_LAYERS; i++) {
+		layer_key(key, sizeof(key), i, "file");
+		const char *fpath = obs_data_get_string(settings, key);
+		obs_data_erase(clean, key);
+		if (!fpath || !*fpath)
+			continue;
+
+		size_t fsz = 0;
+		uint8_t *fbuf = read_file_utf8(fpath, &fsz);
+		if (!fbuf)
+			continue;
+
+		files[file_count].idx = i;
+		sanitize_name(fpath, files[file_count].name, sizeof(files[file_count].name), "sprite.png");
+		files[file_count].data = fbuf;
+		files[file_count].size = fsz;
+		file_count++;
+	}
+
+	const char *json = obs_data_get_json(clean);
+	if (!json)
+		json = "{}";
+	uint32_t json_len = (uint32_t)strlen(json);
+
+	FILE *out = _wfopen(path_w, L"wb");
+	bool ok = out != NULL;
+	if (ok) {
+		uint32_t magic = PTUB_MAGIC;
+		uint32_t ver = PTUB_VERSION;
+		ok = fwrite(&magic, 4, 1, out) == 1 && fwrite(&ver, 4, 1, out) == 1 &&
+		     fwrite(&json_len, 4, 1, out) == 1 &&
+		     (json_len == 0 || fwrite(json, 1, json_len, out) == json_len) &&
+		     fwrite(&file_count, 4, 1, out) == 1;
+
+		for (uint32_t i = 0; ok && i < file_count; i++) {
+			uint32_t nlen = (uint32_t)strlen(files[i].name);
+			uint64_t dlen = (uint64_t)files[i].size;
+			ok = fwrite(&files[i].idx, 4, 1, out) == 1 && fwrite(&nlen, 4, 1, out) == 1 &&
+			     fwrite(files[i].name, 1, nlen, out) == nlen && fwrite(&dlen, 8, 1, out) == 1 &&
+			     (dlen == 0 || fwrite(files[i].data, 1, files[i].size, out) == files[i].size);
+		}
+		if (fclose(out) != 0)
+			ok = false;
+	}
+
+	for (uint32_t i = 0; i < file_count; i++)
+		bfree(files[i].data);
+	obs_data_release(clean);
+	obs_data_release(settings);
+
+	if (ok)
+		show_msg_utf8(T("Export.Success"), MB_OK | MB_ICONINFORMATION);
+	else
+		show_msg_utf8(T("Export.Error"), MB_OK | MB_ICONERROR);
+	return false;
+}
+
+static bool on_import_clicked(obs_properties_t *props, obs_property_t *property, void *data)
+{
+	UNUSED_PARAMETER(property);
+	struct pngtuber *ctx = data;
+	if (!ctx || !ctx->source)
+		return false;
+
+	wchar_t path_w[1024] = {0};
+	OPENFILENAMEW ofn = {0};
+	ofn.lStructSize = sizeof(ofn);
+	ofn.hwndOwner = GetActiveWindow();
+	ofn.lpstrFilter = L"PNGTuber Package (*.pngtube)\0*.pngtube\0All Files (*.*)\0*.*\0";
+	ofn.lpstrFile = path_w;
+	ofn.nMaxFile = 1024;
+	ofn.Flags = OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR;
+	if (!GetOpenFileNameW(&ofn))
+		return false;
+
+	FILE *in = _wfopen(path_w, L"rb");
+	if (!in) {
+		show_msg_utf8(T("Import.Error"), MB_OK | MB_ICONERROR);
+		return false;
+	}
+
+	uint32_t magic = 0, ver = 0, json_len = 0, file_count = 0;
+	if (fread(&magic, 4, 1, in) != 1 || fread(&ver, 4, 1, in) != 1 || magic != PTUB_MAGIC ||
+	    ver != PTUB_VERSION || fread(&json_len, 4, 1, in) != 1 || json_len > PTUB_MAX_JSON) {
+		fclose(in);
+		show_msg_utf8(T("Import.Error"), MB_OK | MB_ICONERROR);
+		return false;
+	}
+
+	char *json_buf = bmalloc((size_t)json_len + 1);
+	if (json_len > 0 && fread(json_buf, 1, json_len, in) != json_len) {
+		bfree(json_buf);
+		fclose(in);
+		show_msg_utf8(T("Import.Error"), MB_OK | MB_ICONERROR);
+		return false;
+	}
+	json_buf[json_len] = '\0';
+
+	obs_data_t *imp = obs_data_create_from_json(json_buf);
+	bfree(json_buf);
+	if (!imp || fread(&file_count, 4, 1, in) != 1 || file_count > MAX_LAYERS) {
+		if (imp)
+			obs_data_release(imp);
+		fclose(in);
+		show_msg_utf8(T("Import.Error"), MB_OK | MB_ICONERROR);
+		return false;
+	}
+
+	/* Готуємо папку для спрайтів: <obs_config>/plugin_config/obs-pngtuber/avatars/<pkg>_<tick> */
+	char *pkg_utf8 = wide_to_utf8(path_w);
+	char pkg_clean[96];
+	sanitize_name(pkg_utf8, pkg_clean, sizeof(pkg_clean), "avatar");
+	bfree(pkg_utf8);
+	char *dot = strrchr(pkg_clean, '.');
+	if (dot && dot != pkg_clean)
+		*dot = '\0';
+
+	char *avatars_root = obs_module_config_path("avatars");
+	if (!avatars_root) {
+		obs_data_release(imp);
+		fclose(in);
+		show_msg_utf8(T("Import.Error"), MB_OK | MB_ICONERROR);
+		return false;
+	}
+
+	struct dstr dir = {0};
+	dstr_printf(&dir, "%s/%s_%08llx", avatars_root, pkg_clean, (unsigned long long)GetTickCount64());
+	bfree(avatars_root);
+	dstr_replace(&dir, "\\", "/");
+	os_mkdirs(dir.array);
+
+	bool ok = true;
+	char used_names[MAX_LAYERS][260] = {0};
+	uint32_t used_n = 0;
+
+	for (uint32_t i = 0; ok && i < file_count; i++) {
+		int32_t layer_idx = -1;
+		uint32_t nlen = 0;
+		uint64_t dlen = 0;
+		if (fread(&layer_idx, 4, 1, in) != 1 || fread(&nlen, 4, 1, in) != 1 || layer_idx < 0 ||
+		    layer_idx >= MAX_LAYERS || nlen == 0 || nlen > 512) {
+			ok = false;
+			break;
+		}
+
+		char raw_name[513];
+		if (fread(raw_name, 1, nlen, in) != nlen || fread(&dlen, 8, 1, in) != 1 || dlen > PTUB_MAX_FILE) {
+			ok = false;
+			break;
+		}
+		raw_name[nlen] = '\0';
+
+		char safe_name[260];
+		sanitize_name(raw_name, safe_name, sizeof(safe_name), "sprite.png");
+
+		size_t sz = (size_t)dlen;
+		uint8_t *fbuf = sz > 0 ? bmalloc(sz) : bmalloc(1);
+		if (sz > 0 && fread(fbuf, 1, sz, in) != sz) {
+			bfree(fbuf);
+			ok = false;
+			break;
+		}
+
+		bool collision = false;
+		for (uint32_t u = 0; u < used_n; u++) {
+			if (strcmp(used_names[u], safe_name) == 0) {
+				collision = true;
+				break;
+			}
+		}
+
+		struct dstr dst_path = {0};
+		if (collision) {
+			struct dstr sub = {0};
+			dstr_printf(&sub, "%s/L%d", dir.array, layer_idx + 1);
+			os_mkdirs(sub.array);
+			dstr_printf(&dst_path, "%s/%s", sub.array, safe_name);
+			dstr_free(&sub);
+		} else {
+			snprintf(used_names[used_n++], sizeof(used_names[0]), "%s", safe_name);
+			dstr_printf(&dst_path, "%s/%s", dir.array, safe_name);
+		}
+
+		if (write_file_utf8(dst_path.array, fbuf, sz)) {
+			char key[64];
+			layer_key(key, sizeof(key), layer_idx, "file");
+			obs_data_set_string(imp, key, dst_path.array);
+		} else {
+			ok = false;
+		}
+
+		dstr_free(&dst_path);
+		bfree(fbuf);
+	}
+	fclose(in);
+	dstr_free(&dir);
+
+	if (!ok) {
+		obs_data_release(imp);
+		show_msg_utf8(T("Import.Error"), MB_OK | MB_ICONERROR);
+		return false;
+	}
+
+	obs_data_t *settings = obs_source_get_settings(ctx->source);
+	if (settings) {
+		char *saved_mic = bstrdup(obs_data_get_string(settings, "mic_source"));
+		obs_data_clear(settings);
+		obs_data_apply(settings, imp);
+		if (saved_mic && *saved_mic)
+			obs_data_set_string(settings, "mic_source", saved_mic);
+		bfree(saved_mic);
+
+		obs_source_update(ctx->source, settings);
+		if (props)
+			refresh_layer_labels(props, settings);
+		obs_data_release(settings);
+	}
+	obs_data_release(imp);
+
+	return true;
+}
+
 static obs_properties_t *pngtuber_properties(void *data)
 {
 	struct pngtuber *ctx = data;
@@ -1256,6 +1627,10 @@ static obs_properties_t *pngtuber_properties(void *data)
 	obs_property_t *p;
 	char key[64];
 	char label[320];
+
+	/* --- Імпорт / Експорт --- */
+	obs_properties_add_button2(props, "import_avatar", T("ImportAvatar"), on_import_clicked, NULL);
+	obs_properties_add_button2(props, "export_avatar", T("ExportAvatar"), on_export_clicked, NULL);
 
 	/* --- Аудіо --- */
 	p = obs_properties_add_list(props, "mic_source", T("MicSource"), OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_STRING);
