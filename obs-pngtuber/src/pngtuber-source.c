@@ -63,11 +63,13 @@ struct layer {
 	float rot_drag; /* -100..100: сила інерційного повороту від руху по Y */
 	float rot_min;  /* -180..0: максимум повороту проти годинникової стрілки */
 	float rot_max;  /* 0..180: максимум повороту за годинниковою стрілкою */
+	float squash;   /* -30..30: стиснення/розтягування від руху по Y */
 
 	/* Стан симуляції (60 Гц, потік tick/render) */
 	bool sim_init;
 	float sim_drag_x, sim_drag_y;
 	float sim_rot_rad;
+	float sim_scale_x, sim_scale_y;
 };
 
 struct pngtuber {
@@ -354,6 +356,14 @@ static void pngtuber_update(void *data, obs_data_t *settings)
 		}
 		l->rot_min = rmin;
 		l->rot_max = rmax;
+
+		layer_key(key, sizeof(key), i, "squash");
+		float sq = (float)obs_data_get_double(settings, key);
+		if (sq < -30.0f)
+			sq = -30.0f;
+		if (sq > 30.0f)
+			sq = 30.0f;
+		l->squash = sq;
 	}
 
 	float lo = (float)obs_data_get_double(settings, "threshold_low");
@@ -550,6 +560,8 @@ static void step_physics(struct pngtuber *ctx, bool advance_sim)
 				l->sim_drag_x = target_px;
 				l->sim_drag_y = target_py;
 				l->sim_rot_rad = 0.0f;
+				l->sim_scale_x = 1.0f;
+				l->sim_scale_y = 1.0f;
 				l->sim_init = true;
 			} else if (advance_sim) {
 				float prev_drag_y = l->sim_drag_y;
@@ -582,6 +594,17 @@ static void step_physics(struct pngtuber *ctx, bool advance_sim)
 				while (diff < -M_PI_F)
 					diff += (float)TWO_PI;
 				l->sim_rot_rad += diff * 0.25f;
+
+				/* Squash (stretch у PNGTuber-Plus) */
+				float yvel = length * l->squash * 0.01f;
+				if (yvel < -0.9f)
+					yvel = -0.9f;
+				if (yvel > 0.9f)
+					yvel = 0.9f;
+				float target_sx = 1.0f - yvel;
+				float target_sy = 1.0f + yvel;
+				l->sim_scale_x += (target_sx - l->sim_scale_x) * 0.5f;
+				l->sim_scale_y += (target_sy - l->sim_scale_y) * 0.5f;
 			}
 
 			ctx->world_pivot[idx].x = l->sim_drag_x;
@@ -849,6 +872,8 @@ static void draw_contents(struct pngtuber *ctx)
 		gs_matrix_translate3f(ctx->world_pivot[idx].x, ctx->world_pivot[idx].y, 0.0f);
 		if (ctx->world_angle[idx] != 0.0f)
 			gs_matrix_rotaa4f(0.0f, 0.0f, 1.0f, ctx->world_angle[idx]);
+		if (l->sim_scale_x != 1.0f || l->sim_scale_y != 1.0f)
+			gs_matrix_scale3f(l->sim_scale_x, l->sim_scale_y, 1.0f);
 		gs_matrix_translate3f(-l->pivot_x, -l->pivot_y, 0.0f);
 		while (gs_effect_loop(effect, "Draw"))
 			gs_draw_sprite(tex, 0, l->image.image3.image2.image.cx, l->image.image3.image2.image.cy);
@@ -1058,6 +1083,8 @@ static obs_properties_t *pngtuber_properties(void *data)
 
 		layer_key(key, sizeof(key), i, "rdrag");
 		obs_properties_add_float_slider(g, key, T("Layer.RotDrag"), -100.0, 100.0, 0.5);
+		layer_key(key, sizeof(key), i, "squash");
+		obs_properties_add_float_slider(g, key, T("Layer.Squash"), -30.0, 30.0, 0.25);
 		layer_key(key, sizeof(key), i, "rmin");
 		p = obs_properties_add_float_slider(g, key, T("Layer.RotMin"), -180.0, 0.0, 1.0);
 		obs_property_float_set_suffix(p, " °");
