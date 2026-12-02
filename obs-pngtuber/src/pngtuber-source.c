@@ -21,8 +21,8 @@
 #include <stdio.h>
 
 #define MAX_LAYERS 15
-#define METER_MIN_DB -60.0f
-#define LEVEL_DECAY_DB_PER_SEC 40.0f
+#define VOLUME_MAX 0.2f
+#define VOLUME_DECAY_TAU_SEC 0.05f
 #define REBIND_INTERVAL_SEC 1.0f
 #define BLINK_TICK_SEC (1.0f / 60.0f)
 #define BLINK_DURATION_TICKS 12
@@ -93,21 +93,21 @@ struct pngtuber {
 	float rebind_timer;
 
 	SRWLOCK peak_lock;
-	float peak_since_tick; /* лінійний пік з аудіопотоку, 0..1+ */
+	float rms_since_tick; /* лінійне RMS з аудіопотоку */
 
-	float low_db, high_db;
-	float hold_sec;
+	float volume_limit; /* 0..0.2: поріг активації голосу (зелена шкала) */
+	float sense_limit;  /* 0..1.0: поріг спаду чутливості (блакитна шкала) */
 
 	int blink_chance; /* 1..300: шанс 1 з N за тік (60 Гц) */
 	int blink_speed;  /* 0..20: як у PNGTuber-Plus */
 
-	float bounce_strength; /* 0..1000: імпульс підскоку на початку фрази */
-	float bounce_gravity;  /* 100..3000: гравітація повернення вниз */
+	float bounce_strength; /* 0..500: імпульс підскоку на початку фрази */
+	float bounce_gravity;  /* 0..3000: гравітація повернення вниз */
 
 	/* Стан (тільки графічний/tick потік) */
-	float level_db;
+	float volume;             /* 0..0.2+: поточна гучність (зелена шкала) */
+	float volume_sensitivity; /* 0..1.0: інерційна чутливість (блакитна шкала) */
 	bool talking;
-	float hold_left;
 	double time;
 
 	float bounce_y;
@@ -143,24 +143,27 @@ static void audio_capture_cb(void *param, obs_source_t *source, const struct aud
 	struct pngtuber *ctx = param;
 	UNUSED_PARAMETER(source);
 
-	float peak = 0.0f;
-	if (!muted && audio) {
+	float max_rms = 0.0f;
+	if (!muted && audio && audio->frames > 0) {
 		size_t channels = audio_output_get_channels(obs_get_audio());
 		for (size_t c = 0; c < channels && c < MAX_AV_PLANES; c++) {
 			const float *samples = (const float *)audio->data[c];
 			if (!samples)
 				continue;
+			double sum_sq = 0.0;
 			for (uint32_t i = 0; i < audio->frames; i++) {
-				float v = fabsf(samples[i]);
-				if (v > peak)
-					peak = v;
+				double s = (double)samples[i];
+				sum_sq += s * s;
 			}
+			float rms = (float)sqrt(sum_sq / (double)audio->frames);
+			if (rms > max_rms)
+				max_rms = rms;
 		}
 	}
 
 	AcquireSRWLockExclusive(&ctx->peak_lock);
-	if (peak > ctx->peak_since_tick)
-		ctx->peak_since_tick = peak;
+	if (max_rms > ctx->rms_since_tick)
+		ctx->rms_since_tick = max_rms;
 	ReleaseSRWLockExclusive(&ctx->peak_lock);
 }
 
@@ -368,16 +371,19 @@ static void pngtuber_update(void *data, obs_data_t *settings)
 		l->squash = sq;
 	}
 
-	float lo = (float)obs_data_get_double(settings, "threshold_low");
-	float hi = (float)obs_data_get_double(settings, "threshold_high");
-	if (lo > hi) {
-		float t = lo;
-		lo = hi;
-		hi = t;
-	}
-	ctx->low_db = lo;
-	ctx->high_db = hi;
-	ctx->hold_sec = (float)obs_data_get_int(settings, "hold_ms") / 1000.0f;
+	float vl = (float)obs_data_get_double(settings, "volume_limit");
+	if (vl < 0.0f)
+		vl = 0.0f;
+	if (vl > VOLUME_MAX)
+		vl = VOLUME_MAX;
+	ctx->volume_limit = vl;
+
+	float sl = (float)obs_data_get_double(settings, "sense_limit");
+	if (sl < 0.0f)
+		sl = 0.0f;
+	if (sl > 1.0f)
+		sl = 1.0f;
+	ctx->sense_limit = sl;
 
 	int bc = (int)obs_data_get_int(settings, "blink_chance");
 	if (bc < 1)
@@ -422,7 +428,6 @@ static void *pngtuber_create(obs_data_t *settings, obs_source_t *source)
 	ctx->source = source;
 	InitializeSRWLock(&ctx->bind_lock);
 	InitializeSRWLock(&ctx->peak_lock);
-	ctx->level_db = -100.0f;
 	ctx->sim_accum = SIM_TICK_SEC;
 	ctx->rng_state = (uint32_t)(GetTickCount64() ^ (uintptr_t)ctx);
 	if (ctx->rng_state == 0)
@@ -676,34 +681,25 @@ static void pngtuber_tick(void *data, float seconds)
 	}
 
 	AcquireSRWLockExclusive(&ctx->peak_lock);
-	float peak = ctx->peak_since_tick;
-	ctx->peak_since_tick = 0.0f;
+	float rms = ctx->rms_since_tick;
+	ctx->rms_since_tick = 0.0f;
 	ReleaseSRWLockExclusive(&ctx->peak_lock);
 
-	float peak_db = peak > 0.00001f ? 20.0f * log10f(peak) : -100.0f;
+	/* Нижня шкала (зелена, 0..0.2): швидка реакція, спад ~50 мс як 100 мс буфер */
+	float decayed_vol = ctx->volume * expf(-seconds / VOLUME_DECAY_TAU_SEC);
+	ctx->volume = rms > decayed_vol ? rms : decayed_vol;
 
-	/* Рівень як у звичайного індикатора: миттєво вгору, плавно вниз */
-	float decayed = ctx->level_db - LEVEL_DECAY_DB_PER_SEC * seconds;
-	ctx->level_db = peak_db > decayed ? peak_db : decayed;
-	if (ctx->level_db < -100.0f)
-		ctx->level_db = -100.0f;
+	/* Верхня шкала (блакитна, 0..1): точна формула PNGTuber-Plus */
+	float sens_decay = seconds * 2.0f;
+	if (sens_decay > 1.0f)
+		sens_decay = 1.0f;
+	ctx->volume_sensitivity += (0.0f - ctx->volume_sensitivity) * sens_decay;
+
+	if (ctx->volume > ctx->volume_limit)
+		ctx->volume_sensitivity = 1.0f;
 
 	bool was_talking = ctx->talking;
-
-	/* Гістерезис: почали говорити — коли рівень >= верхнього порогу,
-	 * перестали — коли рівень < нижнього порогу довше за hold. */
-	if (ctx->level_db >= ctx->high_db) {
-		ctx->talking = true;
-		ctx->hold_left = ctx->hold_sec;
-	} else if (ctx->talking) {
-		if (ctx->level_db >= ctx->low_db) {
-			ctx->hold_left = ctx->hold_sec;
-		} else {
-			ctx->hold_left -= seconds;
-			if (ctx->hold_left <= 0.0f)
-				ctx->talking = false;
-		}
-	}
+	ctx->talking = (ctx->volume_sensitivity > ctx->sense_limit);
 
 	/* Початок фрази -> підскок аватара (onSpeak у PNGTuber-Plus) */
 	if (!was_talking && ctx->talking && ctx->bounce_y > -16.0f && ctx->bounce_strength > 0.0f &&
@@ -780,9 +776,9 @@ static void draw_rect(gs_effect_t *solid, gs_eparam_t *color_param, float x, flo
 	gs_matrix_pop();
 }
 
-static float db_to_meter_x(float db, float width)
+static float norm_to_meter_x(float val, float max_val, float width)
 {
-	float t = (db - METER_MIN_DB) / (0.0f - METER_MIN_DB);
+	float t = max_val > 0.0f ? (val / max_val) : 0.0f;
 	if (t < 0.0f)
 		t = 0.0f;
 	if (t > 1.0f)
@@ -849,15 +845,26 @@ static void render_debug(struct pngtuber *ctx, const struct vec2 *world_pivot, c
 
 	float w = (float)ctx->width - 20.0f;
 	if (w >= 50.0f) {
-		float x0 = 10.0f, y0 = 10.0f, h = 16.0f;
+		float x0 = 10.0f, h = 14.0f;
 
-		/* кольори у форматі 0xAABBGGRR */
-		draw_rect(solid, color, x0 - 2, y0 - 2, w + 4, h + 4, 0xC0000000);
-		float lw = db_to_meter_x(ctx->level_db, w);
-		if (lw >= 1.0f)
-			draw_rect(solid, color, x0, y0, lw, h, ctx->talking ? 0xFF30D030 : 0xFF808080);
-		draw_rect(solid, color, x0 + db_to_meter_x(ctx->low_db, w) - 1, y0 - 2, 2, h + 4, 0xFF00D0FF);
-		draw_rect(solid, color, x0 + db_to_meter_x(ctx->high_db, w) - 1, y0 - 2, 2, h + 4, 0xFF3030FF);
+		/* Верхня шкала — блакитна (Sensitivity 0..1.0, як у PNGTuber-Plus) */
+		float y_sens = 10.0f;
+		draw_rect(solid, color, x0 - 2, y_sens - 2, w + 4, h + 4, 0xC0000000);
+		float sw = norm_to_meter_x(ctx->volume_sensitivity, 1.0f, w);
+		if (sw >= 1.0f)
+			draw_rect(solid, color, x0, y_sens, sw, h, ctx->talking ? 0xFFFFC020 : 0xFF906020);
+		draw_rect(solid, color, x0 + norm_to_meter_x(ctx->sense_limit, 1.0f, w) - 1, y_sens - 2, 2, h + 4,
+			  0xFFFFFFFF);
+
+		/* Нижня шкала — зелена (Volume 0..0.2, як у PNGTuber-Plus) */
+		float y_vol = 30.0f;
+		draw_rect(solid, color, x0 - 2, y_vol - 2, w + 4, h + 4, 0xC0000000);
+		float vw = norm_to_meter_x(ctx->volume, VOLUME_MAX, w);
+		if (vw >= 1.0f)
+			draw_rect(solid, color, x0, y_vol, vw, h,
+				  ctx->volume > ctx->volume_limit ? 0xFF30E040 : 0xFF207030);
+		draw_rect(solid, color, x0 + norm_to_meter_x(ctx->volume_limit, VOLUME_MAX, w) - 1, y_vol - 2, 2, h + 4,
+			  0xFF00E0FF);
 	}
 
 	/* Хрестики точок опори для видимих шарів (малюємо поверх спрайтів у порядку Z) */
@@ -1056,16 +1063,11 @@ static obs_properties_t *pngtuber_properties(void *data)
 		obs_enum_sources(enum_audio_sources, &e);
 	}
 
-	p = obs_properties_add_float_slider(props, "threshold_low", T("ThresholdLow"), METER_MIN_DB, 0.0, 0.5);
-	obs_property_float_set_suffix(p, " dB");
-	obs_property_set_long_description(p, T("ThresholdLow.Description"));
+	p = obs_properties_add_float_slider(props, "volume_limit", T("VolumeLimit"), 0.0, VOLUME_MAX, 0.001);
+	obs_property_set_long_description(p, T("VolumeLimit.Description"));
 
-	p = obs_properties_add_float_slider(props, "threshold_high", T("ThresholdHigh"), METER_MIN_DB, 0.0, 0.5);
-	obs_property_float_set_suffix(p, " dB");
-	obs_property_set_long_description(p, T("ThresholdHigh.Description"));
-
-	p = obs_properties_add_int_slider(props, "hold_ms", T("HoldTime"), 0, 1000, 10);
-	obs_property_int_set_suffix(p, " ms");
+	p = obs_properties_add_float_slider(props, "sense_limit", T("SenseLimit"), 0.0, 1.0, 0.01);
+	obs_property_set_long_description(p, T("SenseLimit.Description"));
 
 	obs_properties_add_bool(props, "show_meter", T("ShowMeter"));
 
@@ -1179,9 +1181,8 @@ static void pngtuber_defaults(obs_data_t *settings)
 	char key[64];
 
 	obs_data_set_default_string(settings, "mic_source", "");
-	obs_data_set_default_double(settings, "threshold_low", -40.0);
-	obs_data_set_default_double(settings, "threshold_high", -30.0);
-	obs_data_set_default_int(settings, "hold_ms", 200);
+	obs_data_set_default_double(settings, "volume_limit", 0.015);
+	obs_data_set_default_double(settings, "sense_limit", 0.75);
 	obs_data_set_default_bool(settings, "show_meter", false);
 	obs_data_set_default_int(settings, "blink_chance", 20);
 	obs_data_set_default_int(settings, "blink_speed", 8);
