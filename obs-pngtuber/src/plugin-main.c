@@ -9,10 +9,11 @@ MODULE_EXPORT const char *obs_module_description(void)
 }
 
 extern struct obs_source_info pngtuber_source_info;
+extern const char *const pngtuber_version;
 
 bool obs_module_load(void)
 {
 	obs_register_source(&pngtuber_source_info);
-	blog(LOG_INFO, "[pngtuber] plugin loaded");
+	blog(LOG_INFO, "[pngtuber] plugin v%s loaded", pngtuber_version);
 	return true;
 }

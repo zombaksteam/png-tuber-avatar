@@ -21,6 +21,11 @@
 #include <string.h>
 #include <stdio.h>
 
+#define PNGTUBER_VERSION "1.0.0"
+#define PNGTUBER_URL "https://github.com/zombaksteam/png-tuber-avatar"
+
+const char *const pngtuber_version = PNGTUBER_VERSION;
+
 #define MAX_LAYERS 15
 #define VOLUME_MAX 0.2f
 #define VOLUME_DECAY_TAU_SEC 0.05f
@@ -1788,7 +1793,7 @@ static void pngtuber_defaults(obs_data_t *settings)
 
 	obs_data_set_default_string(
 		settings, "author_info",
-		"<a href=\"https://github.com/zombaksteam/png-tuber-avatar\">https://github.com/zombaksteam/png-tuber-avatar</a>");
+		"<a href=\"" PNGTUBER_URL "\">" PNGTUBER_URL "</a> &nbsp;(v" PNGTUBER_VERSION ")");
 	obs_data_set_default_string(settings, "mic_source", "");
 	obs_data_set_default_double(settings, "volume_limit", 0.015);
 	obs_data_set_default_double(settings, "sense_limit", 0.75);
