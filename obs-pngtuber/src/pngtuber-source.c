@@ -57,6 +57,9 @@ struct pngtuber {
 	uint32_t width, height;
 	bool show_meter;
 
+	/* Проміжна текстура розміром з полотно: все, що за її межами, обрізається */
+	gs_texrender_t *texrender;
+
 	/* Аудіо */
 	SRWLOCK bind_lock;
 	char *mic_name;
@@ -314,6 +317,8 @@ static void pngtuber_destroy(void *data)
 	obs_enter_graphics();
 	for (int i = 0; i < MAX_LAYERS; i++)
 		layer_free_image(&ctx->layers[i]);
+	gs_texrender_destroy(ctx->texrender);
+	ctx->texrender = NULL;
 	obs_leave_graphics();
 
 	for (int i = 0; i < MAX_LAYERS; i++)
@@ -483,6 +488,10 @@ static void render_meter(struct pngtuber *ctx)
 		return;
 	float x0 = 10.0f, y0 = 10.0f, h = 16.0f;
 
+	/* результат у текстурі має бути premultiplied alpha */
+	gs_blend_state_push();
+	gs_blend_function_separate(GS_BLEND_SRCALPHA, GS_BLEND_INVSRCALPHA, GS_BLEND_ONE, GS_BLEND_INVSRCALPHA);
+
 	/* кольори у форматі 0xAABBGGRR */
 	draw_rect(solid, color, x0 - 2, y0 - 2, w + 4, h + 4, 0xC0000000);
 	float lw = db_to_meter_x(ctx->level_db, w);
@@ -490,13 +499,13 @@ static void render_meter(struct pngtuber *ctx)
 		draw_rect(solid, color, x0, y0, lw, h, ctx->talking ? 0xFF30D030 : 0xFF808080);
 	draw_rect(solid, color, x0 + db_to_meter_x(ctx->low_db, w) - 1, y0 - 2, 2, h + 4, 0xFF00D0FF);
 	draw_rect(solid, color, x0 + db_to_meter_x(ctx->high_db, w) - 1, y0 - 2, 2, h + 4, 0xFF3030FF);
+
+	gs_blend_state_pop();
 }
 
-static void pngtuber_render(void *data, gs_effect_t *unused)
+/* Малює всі шари в поточну ціль рендеру (координати полотна) */
+static void draw_contents(struct pngtuber *ctx)
 {
-	struct pngtuber *ctx = data;
-	UNUSED_PARAMETER(unused);
-
 	struct vec2 pos[MAX_LAYERS];
 	bool visible[MAX_LAYERS];
 	resolve_layers(ctx, pos, visible);
@@ -544,6 +553,52 @@ static void pngtuber_render(void *data, gs_effect_t *unused)
 
 	if (ctx->show_meter)
 		render_meter(ctx);
+}
+
+static void pngtuber_render(void *data, gs_effect_t *unused)
+{
+	struct pngtuber *ctx = data;
+	UNUSED_PARAMETER(unused);
+
+	const uint32_t w = ctx->width, h = ctx->height;
+	if (!w || !h)
+		return;
+
+	if (!ctx->texrender)
+		ctx->texrender = gs_texrender_create(GS_RGBA, GS_ZS_NONE);
+
+	/* 1) Малюємо аватар у текстуру розміром з полотно — так нічого
+	 *    не вилазить за межі джерела (червону рамку в OBS). */
+	gs_texrender_reset(ctx->texrender);
+	if (!gs_texrender_begin_with_color_space(ctx->texrender, w, h, GS_CS_SRGB))
+		return;
+
+	struct vec4 clear;
+	vec4_zero(&clear);
+	gs_clear(GS_CLEAR_COLOR, &clear, 0.0f, 0);
+	gs_ortho(0.0f, (float)w, 0.0f, (float)h, -100.0f, 100.0f);
+	draw_contents(ctx);
+	gs_texrender_end(ctx->texrender);
+
+	/* 2) Виводимо текстуру в сцену */
+	gs_texture_t *tex = gs_texrender_get_texture(ctx->texrender);
+	if (!tex)
+		return;
+
+	gs_effect_t *effect = obs_get_base_effect(OBS_EFFECT_DEFAULT);
+	gs_eparam_t *image = gs_effect_get_param_by_name(effect, "image");
+
+	const bool prev_srgb = gs_framebuffer_srgb_enabled();
+	gs_enable_framebuffer_srgb(true);
+	gs_blend_state_push();
+	gs_blend_function(GS_BLEND_ONE, GS_BLEND_INVSRCALPHA);
+
+	gs_effect_set_texture_srgb(image, tex);
+	while (gs_effect_loop(effect, "Draw"))
+		gs_draw_sprite(tex, 0, w, h);
+
+	gs_blend_state_pop();
+	gs_enable_framebuffer_srgb(prev_srgb);
 }
 
 /* ------------------------------------------------------------------------- */
