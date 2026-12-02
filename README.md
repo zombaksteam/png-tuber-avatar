@@ -4,7 +4,7 @@ A lightweight native PNGTuber avatar source plugin for OBS Studio (Windows 10/11
 
 ## Installation (Prebuilt Release)
 
-1. Download the release archive (`obs-pngtuber-*.zip`) from **Releases**.
+1. Download the release archive matching your OBS Studio version (`obs-pngtuber-*-obs32.zip` for OBS 32.x, or `obs-pngtuber-*-obs33.zip` for OBS 33.x) from **Releases**.
 2. Close OBS Studio completely.
 3. Extract the contents of the archive directly into your OBS Studio installation directory (e.g. `C:\Program Files\obs-studio\` or your portable OBS folder), merging the `obs-plugins` and `data` folders:
    - `obs-plugins\64bit\obs-pngtuber.dll`
@@ -12,7 +12,7 @@ A lightweight native PNGTuber avatar source plugin for OBS Studio (Windows 10/11
 4. Launch OBS Studio.
 5. In any scene, click **+** under **Sources** → select **PNGTuber Avatar**.
 
-> Tested on OBS Studio 32.2.2 (64-bit Windows).
+> Tested on OBS Studio 32.2.2 and built against OBS Studio 32.2.2 & 33.0.3 SDKs (64-bit Windows).
 
 ## Features & Usage
 
@@ -48,12 +48,16 @@ Each layer can be toggled via its checkbox and configured independently:
 
 Requirements: Visual Studio Build Tools 2022 (C++ Desktop workload + Windows SDK), `git`, and an installed/portable OBS Studio (`bin\64bit\obs.dll`).
 
-1. Clone OBS Studio headers (`libobs` only) into `obs-studio` inside the repository root:
+1. Clone OBS Studio headers (`libobs` only) into the repository root (`obs-studio` for 32.2.2, and optionally `obs-studio-33` for 33.0.3):
    ```powershell
    git clone --depth 1 --branch 32.2.2 --filter=blob:none --sparse https://github.com/obsproject/obs-studio.git obs-studio
    git -C obs-studio sparse-checkout set libobs
+
+   # Optional: OBS 33 headers (plus place 33.x bin\64bit\obs.dll into .\obs-33\bin\64bit\obs.dll)
+   git clone --depth 1 --branch 33.0.3 --filter=blob:none --sparse https://github.com/obsproject/obs-studio.git obs-studio-33
+   git -C obs-studio-33 sparse-checkout set libobs
    ```
-2. Build (outputs `obs-pngtuber\build\obs-pngtuber.dll` and populates `dist\` ready for release archiving):
+2. Build (automatically populates `dist\obs-32\` and `dist\obs-33\` when both SDKs are present):
    ```powershell
    powershell -ExecutionPolicy Bypass -File .\obs-pngtuber\build.ps1
    ```

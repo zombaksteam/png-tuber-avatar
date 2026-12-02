@@ -34,6 +34,26 @@ const char *const pngtuber_version = PNGTUBER_VERSION;
 #define BLINK_DURATION_TICKS 12
 #define BLINK_COOLDOWN_BASE_TICKS 420.0f
 
+#if LIBOBS_API_MAJOR_VER >= 33
+typedef gs_image_file_ex_t pngtuber_image_t;
+#define pt_image_init(img, path) gs_image_file_ex_init((img), (path), GS_IMAGE_ALPHA_PREMULTIPLY_SRGB)
+#define pt_image_free(img) gs_image_file_ex_free(img)
+#define pt_image_init_texture(img) gs_image_file_ex_init_texture(img)
+#define pt_image_loaded(img) ((img)->loaded)
+#define pt_image_tex(img) ((img)->texture)
+#define pt_image_cx(img) ((img)->cx)
+#define pt_image_cy(img) ((img)->cy)
+#else
+typedef gs_image_file4_t pngtuber_image_t;
+#define pt_image_init(img, path) gs_image_file4_init((img), (path), GS_IMAGE_ALPHA_PREMULTIPLY_SRGB)
+#define pt_image_free(img) gs_image_file4_free(img)
+#define pt_image_init_texture(img) gs_image_file4_init_texture(img)
+#define pt_image_loaded(img) ((img)->image3.image2.image.loaded)
+#define pt_image_tex(img) ((img)->image3.image2.image.texture)
+#define pt_image_cx(img) ((img)->image3.image2.image.cx)
+#define pt_image_cy(img) ((img)->image3.image2.image.cy)
+#endif
+
 #define T(s) obs_module_text(s)
 #define LOG(level, fmt, ...) blog(level, "[pngtuber] " fmt, ##__VA_ARGS__)
 
@@ -58,7 +78,7 @@ enum layer_vis_blink {
 struct layer {
 	bool enabled;
 	char *path;
-	gs_image_file4_t image;
+	pngtuber_image_t image;
 	bool image_loaded;
 
 	int parent; /* -1 = немає, інакше індекс 0..MAX_LAYERS-1 */
@@ -240,7 +260,7 @@ static void set_mic_name(struct pngtuber *ctx, const char *name)
 static void layer_free_image(struct layer *l)
 {
 	if (l->image_loaded) {
-		gs_image_file4_free(&l->image);
+		pt_image_free(&l->image);
 		l->image_loaded = false;
 	}
 	memset(&l->image, 0, sizeof(l->image));
@@ -254,12 +274,12 @@ static void layer_set_path(struct layer *l, const char *path)
 		return;
 
 	/* Декодуємо картинку поза графічним контекстом */
-	gs_image_file4_t img;
+	pngtuber_image_t img;
 	memset(&img, 0, sizeof(img));
 	bool ok = false;
 	if (*path) {
-		gs_image_file4_init(&img, path, GS_IMAGE_ALPHA_PREMULTIPLY_SRGB);
-		ok = img.image3.image2.image.loaded;
+		pt_image_init(&img, path);
+		ok = pt_image_loaded(&img);
 		if (!ok)
 			LOG(LOG_WARNING, "не вдалося завантажити '%s'", path);
 	}
@@ -267,11 +287,11 @@ static void layer_set_path(struct layer *l, const char *path)
 	obs_enter_graphics();
 	layer_free_image(l);
 	if (ok) {
-		gs_image_file4_init_texture(&img);
+		pt_image_init_texture(&img);
 		l->image = img;
 		l->image_loaded = true;
 	} else if (*path) {
-		gs_image_file4_free(&img);
+		pt_image_free(&img);
 	}
 	obs_leave_graphics();
 
@@ -956,7 +976,7 @@ static void draw_contents(struct pngtuber *ctx)
 	for (int k = 0; k < count; k++) {
 		int idx = order[k];
 		const struct layer *l = &ctx->layers[idx];
-		gs_texture_t *tex = l->image.image3.image2.image.texture;
+		gs_texture_t *tex = pt_image_tex(&l->image);
 		if (!tex)
 			continue;
 
@@ -964,7 +984,7 @@ static void draw_contents(struct pngtuber *ctx)
 		gs_matrix_push();
 		gs_matrix_mul(&ctx->world_draw_mat[idx]);
 		while (gs_effect_loop(effect, "Draw"))
-			gs_draw_sprite(tex, 0, l->image.image3.image2.image.cx, l->image.image3.image2.image.cy);
+			gs_draw_sprite(tex, 0, pt_image_cx(&l->image), pt_image_cy(&l->image));
 		gs_matrix_pop();
 	}
 
@@ -1064,8 +1084,8 @@ static bool on_center_pivot_clicked(obs_properties_t *props, obs_property_t *pro
 
 	obs_enter_graphics();
 	const struct layer *l = &ctx->layers[idx];
-	uint32_t cx = l->image_loaded ? l->image.image3.image2.image.cx : 0;
-	uint32_t cy = l->image_loaded ? l->image.image3.image2.image.cy : 0;
+	uint32_t cx = l->image_loaded ? pt_image_cx(&l->image) : 0;
+	uint32_t cy = l->image_loaded ? pt_image_cy(&l->image) : 0;
 	obs_leave_graphics();
 
 	if (cx == 0 || cy == 0)
