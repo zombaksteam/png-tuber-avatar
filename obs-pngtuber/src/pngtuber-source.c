@@ -31,6 +31,8 @@
 
 #define TWO_PI 6.283185307179586
 #define DEG_TO_RAD 0.017453292519943295f
+#define M_PI_F 3.14159265358979323846f
+#define SIM_TICK_SEC (1.0f / 60.0f)
 
 enum layer_visibility {
 	VIS_HIDDEN = 0,
@@ -55,8 +57,17 @@ struct layer {
 
 	float x_freq, x_amp;
 	float y_freq, y_amp;
-	float rot;
-	float rot_freq, rot_amp;
+
+	float drag_speed; /* 0..30: плавність (відставання) руху */
+	bool ignore_bounce;
+	float rot_drag; /* -100..100: сила інерційного повороту від руху по Y */
+	float rot_min;  /* -180..0: максимум повороту проти годинникової стрілки */
+	float rot_max;  /* 0..180: максимум повороту за годинниковою стрілкою */
+
+	/* Стан симуляції (60 Гц, потік tick/render) */
+	bool sim_init;
+	float sim_drag_x, sim_drag_y;
+	float sim_rot_rad;
 };
 
 struct pngtuber {
@@ -86,11 +97,22 @@ struct pngtuber {
 	int blink_chance; /* 1..300: шанс 1 з N за тік (60 Гц) */
 	int blink_speed;  /* 0..20: як у PNGTuber-Plus */
 
+	float bounce_strength; /* 0..1000: імпульс підскоку на початку фрази */
+	float bounce_gravity;  /* 100..3000: гравітація повернення вниз */
+
 	/* Стан (тільки графічний/tick потік) */
 	float level_db;
 	bool talking;
 	float hold_left;
 	double time;
+
+	float bounce_y;
+	float bounce_vel;
+	float sim_accum;
+
+	struct vec2 world_pivot[MAX_LAYERS];
+	float world_angle[MAX_LAYERS];
+	bool layer_visible[MAX_LAYERS];
 
 	bool blinking;
 	int blink_tick;
@@ -248,6 +270,8 @@ static const char *pngtuber_get_name(void *unused)
 	return T("PNGTuberAvatar");
 }
 
+static void step_physics(struct pngtuber *ctx, bool advance_sim);
+
 static void pngtuber_update(void *data, obs_data_t *settings)
 {
 	struct pngtuber *ctx = data;
@@ -271,22 +295,41 @@ static void pngtuber_update(void *data, obs_data_t *settings)
 		l->enabled = obs_data_get_bool(settings, key);
 
 		layer_key(key, sizeof(key), i, "parent");
-		l->parent = (int)obs_data_get_int(settings, key) - 1;
-		if (l->parent < -1 || l->parent >= MAX_LAYERS || l->parent == i)
-			l->parent = -1;
+		int new_parent = (int)obs_data_get_int(settings, key) - 1;
+		if (new_parent < -1 || new_parent >= MAX_LAYERS || new_parent == i)
+			new_parent = -1;
 
 		layer_key(key, sizeof(key), i, "x");
-		l->x = (float)obs_data_get_int(settings, key);
+		float new_x = (float)obs_data_get_int(settings, key);
 		layer_key(key, sizeof(key), i, "y");
-		l->y = (float)obs_data_get_int(settings, key);
+		float new_y = (float)obs_data_get_int(settings, key);
 		layer_key(key, sizeof(key), i, "px");
-		l->pivot_x = (float)obs_data_get_int(settings, key);
+		float new_px = (float)obs_data_get_int(settings, key);
 		layer_key(key, sizeof(key), i, "py");
-		l->pivot_y = (float)obs_data_get_int(settings, key);
+		float new_py = (float)obs_data_get_int(settings, key);
+
+		if (l->parent != new_parent || l->x != new_x || l->y != new_y || l->pivot_x != new_px ||
+		    l->pivot_y != new_py) {
+			l->sim_init = false;
+		}
+		l->parent = new_parent;
+		l->x = new_x;
+		l->y = new_y;
+		l->pivot_x = new_px;
+		l->pivot_y = new_py;
+
 		layer_key(key, sizeof(key), i, "z");
 		l->z = (int)obs_data_get_int(settings, key);
 		layer_key(key, sizeof(key), i, "vis");
 		l->visibility = (int)obs_data_get_int(settings, key);
+
+		layer_key(key, sizeof(key), i, "drag");
+		l->drag_speed = (float)obs_data_get_double(settings, key);
+		if (l->drag_speed < 0.0f)
+			l->drag_speed = 0.0f;
+
+		layer_key(key, sizeof(key), i, "ignore_bounce");
+		l->ignore_bounce = obs_data_get_bool(settings, key);
 
 		layer_key(key, sizeof(key), i, "xfreq");
 		l->x_freq = (float)obs_data_get_double(settings, key);
@@ -296,12 +339,21 @@ static void pngtuber_update(void *data, obs_data_t *settings)
 		l->y_freq = (float)obs_data_get_double(settings, key);
 		layer_key(key, sizeof(key), i, "yamp");
 		l->y_amp = (float)obs_data_get_double(settings, key);
-		layer_key(key, sizeof(key), i, "rot");
-		l->rot = (float)obs_data_get_double(settings, key);
-		layer_key(key, sizeof(key), i, "rfreq");
-		l->rot_freq = (float)obs_data_get_double(settings, key);
-		layer_key(key, sizeof(key), i, "ramp");
-		l->rot_amp = (float)obs_data_get_double(settings, key);
+
+		layer_key(key, sizeof(key), i, "rdrag");
+		l->rot_drag = (float)obs_data_get_double(settings, key);
+
+		layer_key(key, sizeof(key), i, "rmin");
+		float rmin = (float)obs_data_get_double(settings, key);
+		layer_key(key, sizeof(key), i, "rmax");
+		float rmax = (float)obs_data_get_double(settings, key);
+		if (rmin > rmax) {
+			float t = rmin;
+			rmin = rmax;
+			rmax = t;
+		}
+		l->rot_min = rmin;
+		l->rot_max = rmax;
 	}
 
 	float lo = (float)obs_data_get_double(settings, "threshold_low");
@@ -328,6 +380,25 @@ static void pngtuber_update(void *data, obs_data_t *settings)
 	if (bs > 20)
 		bs = 20;
 	ctx->blink_speed = bs;
+
+	float bounce = (float)obs_data_get_int(settings, "bounce");
+	if (bounce < 0.0f)
+		bounce = 0.0f;
+	if (bounce > 500.0f)
+		bounce = 500.0f;
+	ctx->bounce_strength = bounce;
+
+	float gravity = (float)obs_data_get_int(settings, "gravity");
+	if (gravity < 0.0f)
+		gravity = 0.0f;
+	if (gravity > 3000.0f)
+		gravity = 3000.0f;
+	ctx->bounce_gravity = gravity;
+	if (ctx->bounce_gravity <= 0.0f) {
+		ctx->bounce_y = 0.0f;
+		ctx->bounce_vel = 0.0f;
+	}
+	step_physics(ctx, false);
 	obs_leave_graphics();
 
 	set_mic_name(ctx, obs_data_get_string(settings, "mic_source"));
@@ -340,6 +411,7 @@ static void *pngtuber_create(obs_data_t *settings, obs_source_t *source)
 	InitializeSRWLock(&ctx->bind_lock);
 	InitializeSRWLock(&ctx->peak_lock);
 	ctx->level_db = -100.0f;
+	ctx->sim_accum = SIM_TICK_SEC;
 	ctx->rng_state = (uint32_t)(GetTickCount64() ^ (uintptr_t)ctx);
 	if (ctx->rng_state == 0)
 		ctx->rng_state = 0x12345678u;
@@ -385,6 +457,149 @@ static uint32_t pngtuber_get_height(void *data)
 	return ctx->height;
 }
 
+static bool layer_visible_self(const struct pngtuber *ctx, const struct layer *l)
+{
+	if (!l->enabled || !l->image_loaded)
+		return false;
+	switch (l->visibility) {
+	case VIS_ALWAYS:
+		return true;
+	case VIS_TALKING:
+		return ctx->talking && !ctx->blinking;
+	case VIS_SILENT:
+		return !ctx->talking && !ctx->blinking;
+	case VIS_TALKING_BLINK:
+		return ctx->talking && ctx->blinking;
+	case VIS_SILENT_BLINK:
+		return !ctx->talking && ctx->blinking;
+	default:
+		return false;
+	}
+}
+
+/* Один крок фізики (60 Гц, як у PNGTuber-Plus):
+ * підскок при початку розмови, інерційний drag і rotationalDrag. */
+static void step_physics(struct pngtuber *ctx, bool advance_sim)
+{
+	float bounce_change = 0.0f;
+	if (advance_sim) {
+		float prev_bounce = ctx->bounce_y;
+		if (ctx->bounce_gravity <= 0.0f) {
+			ctx->bounce_y = 0.0f;
+			ctx->bounce_vel = 0.0f;
+		} else {
+			ctx->bounce_y += ctx->bounce_vel * SIM_TICK_SEC;
+			if (ctx->bounce_y > 0.0f) {
+				ctx->bounce_y = 0.0f;
+				ctx->bounce_vel = 0.0f;
+			} else if (ctx->bounce_y < 0.0f || ctx->bounce_vel < 0.0f) {
+				ctx->bounce_vel += ctx->bounce_gravity * SIM_TICK_SEC;
+			}
+		}
+		bounce_change = prev_bounce - ctx->bounce_y;
+	}
+
+	struct vec2 world_origin[MAX_LAYERS];
+	bool done[MAX_LAYERS] = {0};
+
+	for (int i = 0; i < MAX_LAYERS; i++) {
+		if (done[i])
+			continue;
+
+		/* Будуємо ланцюжок до кореня (із захистом від циклів) */
+		int chain[MAX_LAYERS];
+		int n = 0;
+		int cur = i;
+		bool in_chain[MAX_LAYERS] = {0};
+		while (cur >= 0 && !done[cur] && !in_chain[cur] && n < MAX_LAYERS) {
+			in_chain[cur] = true;
+			chain[n++] = cur;
+			cur = ctx->layers[cur].parent;
+		}
+		bool cyclic = cur >= 0 && in_chain[cur];
+
+		/* Йдемо від кореня до листя */
+		for (int k = n - 1; k >= 0; k--) {
+			int idx = chain[k];
+			struct layer *l = &ctx->layers[idx];
+
+			float ox = 0.0f, oy = 0.0f;
+			if (l->x_amp != 0.0f && l->x_freq != 0.0f)
+				ox = l->x_amp * (float)sin(TWO_PI * l->x_freq * ctx->time);
+			if (l->y_amp != 0.0f && l->y_freq != 0.0f)
+				oy = l->y_amp * (float)sin(TWO_PI * l->y_freq * ctx->time);
+
+			float p_ox = 0.0f, p_oy = ctx->bounce_y, p_ang = 0.0f;
+			bool pvis = true;
+			int p = l->parent;
+			if (p >= 0 && !(cyclic && k == n - 1) && done[p]) {
+				p_ox = world_origin[p].x;
+				p_oy = world_origin[p].y;
+				p_ang = ctx->world_angle[p];
+				pvis = ctx->layer_visible[p];
+			}
+
+			/* Цільова позиція точки опори (wob) у світі */
+			float lx = l->x + ox + l->pivot_x;
+			float ly = l->y + oy + l->pivot_y;
+			float cp = cosf(p_ang), sp = sinf(p_ang);
+			float target_px = p_ox + lx * cp - ly * sp;
+			float target_py = p_oy + lx * sp + ly * cp;
+
+			if (!l->sim_init) {
+				l->sim_drag_x = target_px;
+				l->sim_drag_y = target_py;
+				l->sim_rot_rad = 0.0f;
+				l->sim_init = true;
+			} else if (advance_sim) {
+				float prev_drag_y = l->sim_drag_y;
+
+				if (l->drag_speed <= 0.0f) {
+					l->sim_drag_x = target_px;
+					l->sim_drag_y = target_py;
+				} else {
+					float d = l->drag_speed > 1.0f ? (1.0f / l->drag_speed) : 1.0f;
+					l->sim_drag_x += (target_px - l->sim_drag_x) * d;
+					l->sim_drag_y += (target_py - l->sim_drag_y) * d;
+				}
+
+				/* Вертикальна швидкість -> інерційний поворот у межах [rot_min, rot_max] */
+				float glob_y = prev_drag_y;
+				if (l->ignore_bounce)
+					glob_y -= bounce_change;
+				float length = glob_y - l->sim_drag_y;
+
+				float target_deg = length * l->rot_drag;
+				if (target_deg < l->rot_min)
+					target_deg = l->rot_min;
+				if (target_deg > l->rot_max)
+					target_deg = l->rot_max;
+
+				float target_rad = target_deg * DEG_TO_RAD;
+				float diff = target_rad - l->sim_rot_rad;
+				while (diff > M_PI_F)
+					diff -= (float)TWO_PI;
+				while (diff < -M_PI_F)
+					diff += (float)TWO_PI;
+				l->sim_rot_rad += diff * 0.25f;
+			}
+
+			ctx->world_pivot[idx].x = l->sim_drag_x;
+			ctx->world_pivot[idx].y = l->sim_drag_y;
+
+			float wang = p_ang + l->sim_rot_rad;
+			ctx->world_angle[idx] = wang;
+
+			float cw = cosf(wang), sw = sinf(wang);
+			world_origin[idx].x = l->sim_drag_x - (l->pivot_x * cw - l->pivot_y * sw);
+			world_origin[idx].y = l->sim_drag_y - (l->pivot_x * sw + l->pivot_y * cw);
+
+			ctx->layer_visible[idx] = pvis && layer_visible_self(ctx, l);
+			done[idx] = true;
+		}
+	}
+}
+
 static void pngtuber_tick(void *data, float seconds)
 {
 	struct pngtuber *ctx = data;
@@ -417,6 +632,8 @@ static void pngtuber_tick(void *data, float seconds)
 	if (ctx->level_db < -100.0f)
 		ctx->level_db = -100.0f;
 
+	bool was_talking = ctx->talking;
+
 	/* Гістерезис: почали говорити — коли рівень >= верхнього порогу,
 	 * перестали — коли рівень < нижнього порогу довше за hold. */
 	if (ctx->level_db >= ctx->high_db) {
@@ -431,6 +648,11 @@ static void pngtuber_tick(void *data, float seconds)
 				ctx->talking = false;
 		}
 	}
+
+	/* Початок фрази -> підскок аватара (onSpeak у PNGTuber-Plus) */
+	if (!was_talking && ctx->talking && ctx->bounce_y > -16.0f && ctx->bounce_strength > 0.0f &&
+	    ctx->bounce_gravity > 0.0f)
+		ctx->bounce_vel = -ctx->bounce_strength;
 
 	/* Годинник кліпання очей (фіксовані 60 Гц, як у PNGTuber-Plus) */
 	ctx->blink_accum += seconds;
@@ -469,97 +691,20 @@ static void pngtuber_tick(void *data, float seconds)
 			}
 		}
 	}
-}
 
-static bool layer_visible_self(const struct pngtuber *ctx, const struct layer *l)
-{
-	if (!l->enabled || !l->image_loaded)
-		return false;
-	switch (l->visibility) {
-	case VIS_ALWAYS:
-		return true;
-	case VIS_TALKING:
-		return ctx->talking && !ctx->blinking;
-	case VIS_SILENT:
-		return !ctx->talking && !ctx->blinking;
-	case VIS_TALKING_BLINK:
-		return ctx->talking && ctx->blinking;
-	case VIS_SILENT_BLINK:
-		return !ctx->talking && ctx->blinking;
-	default:
-		return false;
+	/* Фізика руху і повороту на фіксованих 60 Гц */
+	ctx->sim_accum += seconds;
+	if (ctx->sim_accum > 0.25f)
+		ctx->sim_accum = 0.25f;
+
+	bool stepped = false;
+	while (ctx->sim_accum >= SIM_TICK_SEC) {
+		ctx->sim_accum -= SIM_TICK_SEC;
+		step_physics(ctx, true);
+		stepped = true;
 	}
-}
-
-/* Обчислює світову точку опори, кут повороту (рад) та видимість шару.
- * Дочірній шар: позиція і поворот задаються відносно батька, рухається
- * й обертається разом з ним та ховається, якщо прихований батько. */
-static void resolve_layers(const struct pngtuber *ctx, struct vec2 *world_pivot, float *world_angle, bool *visible)
-{
-	struct vec2 world_origin[MAX_LAYERS];
-	bool done[MAX_LAYERS] = {0};
-
-	for (int i = 0; i < MAX_LAYERS; i++) {
-		if (done[i])
-			continue;
-
-		/* Будуємо ланцюжок до кореня (із захистом від циклів) */
-		int chain[MAX_LAYERS];
-		int n = 0;
-		int cur = i;
-		bool in_chain[MAX_LAYERS] = {0};
-		while (cur >= 0 && !done[cur] && !in_chain[cur] && n < MAX_LAYERS) {
-			in_chain[cur] = true;
-			chain[n++] = cur;
-			cur = ctx->layers[cur].parent;
-		}
-		bool cyclic = cur >= 0 && in_chain[cur];
-
-		/* Йдемо від кореня до листя */
-		for (int k = n - 1; k >= 0; k--) {
-			int idx = chain[k];
-			const struct layer *l = &ctx->layers[idx];
-
-			float ox = 0.0f, oy = 0.0f;
-			if (l->x_amp != 0.0f && l->x_freq != 0.0f)
-				ox = l->x_amp * (float)sin(TWO_PI * l->x_freq * ctx->time);
-			if (l->y_amp != 0.0f && l->y_freq != 0.0f)
-				oy = l->y_amp * (float)sin(TWO_PI * l->y_freq * ctx->time);
-
-			float rot_deg = l->rot;
-			if (l->rot_amp != 0.0f && l->rot_freq != 0.0f)
-				rot_deg += l->rot_amp * (float)sin(TWO_PI * l->rot_freq * ctx->time);
-			float local_angle = rot_deg * DEG_TO_RAD;
-
-			float p_ox = 0.0f, p_oy = 0.0f, p_ang = 0.0f;
-			bool pvis = true;
-			int p = l->parent;
-			if (p >= 0 && !(cyclic && k == n - 1) && done[p]) {
-				p_ox = world_origin[p].x;
-				p_oy = world_origin[p].y;
-				p_ang = world_angle[p];
-				pvis = visible[p];
-			}
-
-			/* Позиція точки опори в координатах батька */
-			float lx = l->x + ox + l->pivot_x;
-			float ly = l->y + oy + l->pivot_y;
-			float cp = cosf(p_ang), sp = sinf(p_ang);
-			world_pivot[idx].x = p_ox + lx * cp - ly * sp;
-			world_pivot[idx].y = p_oy + lx * sp + ly * cp;
-
-			float wang = p_ang + local_angle;
-			world_angle[idx] = wang;
-
-			/* Повернений верхній-лівий кут шару для його дочірніх елементів */
-			float cw = cosf(wang), sw = sinf(wang);
-			world_origin[idx].x = world_pivot[idx].x - (l->pivot_x * cw - l->pivot_y * sw);
-			world_origin[idx].y = world_pivot[idx].y - (l->pivot_x * sw + l->pivot_y * cw);
-
-			visible[idx] = pvis && layer_visible_self(ctx, l);
-			done[idx] = true;
-		}
-	}
+	if (!stepped)
+		step_physics(ctx, false);
 }
 
 static void draw_rect(gs_effect_t *solid, gs_eparam_t *color_param, float x, float y, float w, float h, uint32_t rgba)
@@ -668,16 +813,11 @@ static void render_debug(struct pngtuber *ctx, const struct vec2 *world_pivot, c
 /* Малює всі шари в поточну ціль рендеру (координати полотна) */
 static void draw_contents(struct pngtuber *ctx)
 {
-	struct vec2 world_pivot[MAX_LAYERS];
-	float world_angle[MAX_LAYERS];
-	bool visible[MAX_LAYERS];
-	resolve_layers(ctx, world_pivot, world_angle, visible);
-
 	/* Сортування за Z (стабільне: при рівних Z — за номером шару) */
 	int order[MAX_LAYERS];
 	int count = 0;
 	for (int i = 0; i < MAX_LAYERS; i++)
-		if (visible[i])
+		if (ctx->layer_visible[i])
 			order[count++] = i;
 	for (int a = 1; a < count; a++) {
 		int v = order[a];
@@ -706,9 +846,9 @@ static void draw_contents(struct pngtuber *ctx)
 
 		gs_effect_set_texture_srgb(image, tex);
 		gs_matrix_push();
-		gs_matrix_translate3f(world_pivot[idx].x, world_pivot[idx].y, 0.0f);
-		if (world_angle[idx] != 0.0f)
-			gs_matrix_rotaa4f(0.0f, 0.0f, 1.0f, world_angle[idx]);
+		gs_matrix_translate3f(ctx->world_pivot[idx].x, ctx->world_pivot[idx].y, 0.0f);
+		if (ctx->world_angle[idx] != 0.0f)
+			gs_matrix_rotaa4f(0.0f, 0.0f, 1.0f, ctx->world_angle[idx]);
 		gs_matrix_translate3f(-l->pivot_x, -l->pivot_y, 0.0f);
 		while (gs_effect_loop(effect, "Draw"))
 			gs_draw_sprite(tex, 0, l->image.image3.image2.image.cx, l->image.image3.image2.image.cy);
@@ -719,7 +859,7 @@ static void draw_contents(struct pngtuber *ctx)
 	gs_enable_framebuffer_srgb(prev_srgb);
 
 	if (ctx->show_meter)
-		render_debug(ctx, world_pivot, visible, order, count);
+		render_debug(ctx, ctx->world_pivot, ctx->layer_visible, order, count);
 }
 
 static void pngtuber_render(void *data, gs_effect_t *unused)
@@ -839,6 +979,12 @@ static obs_properties_t *pngtuber_properties(void *data)
 	p = obs_properties_add_int_slider(props, "blink_speed", T("BlinkSpeed"), 0, 20, 1);
 	obs_property_set_long_description(p, T("BlinkSpeed.Description"));
 
+	p = obs_properties_add_int_slider(props, "bounce", T("Bounce"), 0, 500, 10);
+	obs_property_set_long_description(p, T("Bounce.Description"));
+
+	p = obs_properties_add_int_slider(props, "gravity", T("Gravity"), 0, 3000, 50);
+	obs_property_set_long_description(p, T("Gravity.Description"));
+
 	/* --- Полотно --- */
 	p = obs_properties_add_int(props, "width", T("Width"), 16, 8192, 1);
 	obs_property_int_set_suffix(p, " px");
@@ -892,6 +1038,11 @@ static obs_properties_t *pngtuber_properties(void *data)
 		obs_property_list_add_int(p, T("Vis.TalkingBlink"), VIS_TALKING_BLINK);
 		obs_property_list_add_int(p, T("Vis.SilentBlink"), VIS_SILENT_BLINK);
 
+		layer_key(key, sizeof(key), i, "drag");
+		obs_properties_add_float_slider(g, key, T("Layer.Drag"), 0.0, 30.0, 0.5);
+		layer_key(key, sizeof(key), i, "ignore_bounce");
+		obs_properties_add_bool(g, key, T("Layer.IgnoreBounce"));
+
 		layer_key(key, sizeof(key), i, "xfreq");
 		p = obs_properties_add_float_slider(g, key, T("Layer.XFreq"), 0.0, 5.0, 0.01);
 		obs_property_float_set_suffix(p, " Hz");
@@ -905,14 +1056,13 @@ static obs_properties_t *pngtuber_properties(void *data)
 		p = obs_properties_add_float_slider(g, key, T("Layer.YAmp"), 0.0, 100.0, 0.5);
 		obs_property_float_set_suffix(p, " px");
 
-		layer_key(key, sizeof(key), i, "rot");
-		p = obs_properties_add_float_slider(g, key, T("Layer.Rot"), -180.0, 180.0, 0.5);
+		layer_key(key, sizeof(key), i, "rdrag");
+		obs_properties_add_float_slider(g, key, T("Layer.RotDrag"), -100.0, 100.0, 0.5);
+		layer_key(key, sizeof(key), i, "rmin");
+		p = obs_properties_add_float_slider(g, key, T("Layer.RotMin"), -180.0, 0.0, 1.0);
 		obs_property_float_set_suffix(p, " °");
-		layer_key(key, sizeof(key), i, "rfreq");
-		p = obs_properties_add_float_slider(g, key, T("Layer.RotFreq"), 0.0, 5.0, 0.01);
-		obs_property_float_set_suffix(p, " Hz");
-		layer_key(key, sizeof(key), i, "ramp");
-		p = obs_properties_add_float_slider(g, key, T("Layer.RotAmp"), 0.0, 180.0, 0.5);
+		layer_key(key, sizeof(key), i, "rmax");
+		p = obs_properties_add_float_slider(g, key, T("Layer.RotMax"), 0.0, 180.0, 1.0);
 		obs_property_float_set_suffix(p, " °");
 
 		layer_key(key, sizeof(key), i, NULL);
@@ -935,6 +1085,8 @@ static void pngtuber_defaults(obs_data_t *settings)
 	obs_data_set_default_bool(settings, "show_meter", false);
 	obs_data_set_default_int(settings, "blink_chance", 20);
 	obs_data_set_default_int(settings, "blink_speed", 8);
+	obs_data_set_default_int(settings, "bounce", 250);
+	obs_data_set_default_int(settings, "gravity", 1000);
 	obs_data_set_default_int(settings, "width", 800);
 	obs_data_set_default_int(settings, "height", 800);
 
@@ -947,6 +1099,10 @@ static void pngtuber_defaults(obs_data_t *settings)
 		obs_data_set_default_int(settings, key, i);
 		layer_key(key, sizeof(key), i, "vis");
 		obs_data_set_default_int(settings, key, VIS_ALWAYS);
+		layer_key(key, sizeof(key), i, "rmin");
+		obs_data_set_default_double(settings, key, -180.0);
+		layer_key(key, sizeof(key), i, "rmax");
+		obs_data_set_default_double(settings, key, 180.0);
 	}
 }
 
