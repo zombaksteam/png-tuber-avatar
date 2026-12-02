@@ -36,13 +36,17 @@
 #define M_PI_F 3.14159265358979323846f
 #define SIM_TICK_SEC (1.0f / 60.0f)
 
-enum layer_visibility {
-	VIS_HIDDEN = 0,
-	VIS_ALWAYS = 1,
-	VIS_TALKING = 2,
-	VIS_SILENT = 3,
-	VIS_TALKING_BLINK = 4,
-	VIS_SILENT_BLINK = 5,
+enum layer_vis_talk {
+	VIS_TALK_ALWAYS = 0,
+	VIS_TALK_SPEAKING = 1,
+	VIS_TALK_SILENT = 2,
+	VIS_TALK_HIDDEN = 3,
+};
+
+enum layer_vis_blink {
+	VIS_BLINK_ALWAYS = 0,
+	VIS_BLINK_OPEN = 1,
+	VIS_BLINK_CLOSED = 2,
 };
 
 struct layer {
@@ -55,7 +59,8 @@ struct layer {
 	float x, y;
 	float pivot_x, pivot_y;
 	int z;
-	int visibility;
+	int vis_talk;
+	int vis_blink;
 
 	float x_freq, x_amp;
 	float y_freq, y_amp;
@@ -327,8 +332,36 @@ static void pngtuber_update(void *data, obs_data_t *settings)
 
 		layer_key(key, sizeof(key), i, "z");
 		l->z = (int)obs_data_get_int(settings, key);
-		layer_key(key, sizeof(key), i, "vis");
-		l->visibility = (int)obs_data_get_int(settings, key);
+
+		char key_talk[64], key_blink[64], key_old[64];
+		layer_key(key_talk, sizeof(key_talk), i, "vis_talk");
+		layer_key(key_blink, sizeof(key_blink), i, "vis_blink");
+		layer_key(key_old, sizeof(key_old), i, "vis");
+		if (!obs_data_has_user_value(settings, key_talk) && !obs_data_has_user_value(settings, key_blink) &&
+		    obs_data_has_user_value(settings, key_old)) {
+			int old_v = (int)obs_data_get_int(settings, key_old);
+			int vt = VIS_TALK_ALWAYS, vb = VIS_BLINK_ALWAYS;
+			if (old_v == 0) {
+				vt = VIS_TALK_HIDDEN;
+			} else if (old_v == 2) {
+				vt = VIS_TALK_SPEAKING;
+				vb = VIS_BLINK_OPEN;
+			} else if (old_v == 3) {
+				vt = VIS_TALK_SILENT;
+				vb = VIS_BLINK_OPEN;
+			} else if (old_v == 4) {
+				vt = VIS_TALK_SPEAKING;
+				vb = VIS_BLINK_CLOSED;
+			} else if (old_v == 5) {
+				vt = VIS_TALK_SILENT;
+				vb = VIS_BLINK_CLOSED;
+			}
+			obs_data_set_int(settings, key_talk, vt);
+			obs_data_set_int(settings, key_blink, vb);
+			obs_data_erase(settings, key_old);
+		}
+		l->vis_talk = (int)obs_data_get_int(settings, key_talk);
+		l->vis_blink = (int)obs_data_get_int(settings, key_blink);
 
 		layer_key(key, sizeof(key), i, "drag");
 		l->drag_speed = (float)obs_data_get_double(settings, key);
@@ -478,17 +511,29 @@ static bool layer_visible_self(const struct pngtuber *ctx, const struct layer *l
 {
 	if (!l->enabled || !l->image_loaded)
 		return false;
-	switch (l->visibility) {
-	case VIS_ALWAYS:
+
+	switch (l->vis_talk) {
+	case VIS_TALK_ALWAYS:
+		break;
+	case VIS_TALK_SPEAKING:
+		if (!ctx->talking)
+			return false;
+		break;
+	case VIS_TALK_SILENT:
+		if (ctx->talking)
+			return false;
+		break;
+	default:
+		return false;
+	}
+
+	switch (l->vis_blink) {
+	case VIS_BLINK_ALWAYS:
 		return true;
-	case VIS_TALKING:
-		return ctx->talking && !ctx->blinking;
-	case VIS_SILENT:
-		return !ctx->talking && !ctx->blinking;
-	case VIS_TALKING_BLINK:
-		return ctx->talking && ctx->blinking;
-	case VIS_SILENT_BLINK:
-		return !ctx->talking && ctx->blinking;
+	case VIS_BLINK_OPEN:
+		return !ctx->blinking;
+	case VIS_BLINK_CLOSED:
+		return ctx->blinking;
 	default:
 		return false;
 	}
@@ -1129,14 +1174,18 @@ static obs_properties_t *pngtuber_properties(void *data)
 		layer_key(key, sizeof(key), i, "z");
 		obs_properties_add_int(g, key, T("Layer.Z"), -100, 100, 1);
 
-		layer_key(key, sizeof(key), i, "vis");
-		p = obs_properties_add_list(g, key, T("Layer.Visibility"), OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
-		obs_property_list_add_int(p, T("Vis.Hidden"), VIS_HIDDEN);
-		obs_property_list_add_int(p, T("Vis.Always"), VIS_ALWAYS);
-		obs_property_list_add_int(p, T("Vis.Talking"), VIS_TALKING);
-		obs_property_list_add_int(p, T("Vis.Silent"), VIS_SILENT);
-		obs_property_list_add_int(p, T("Vis.TalkingBlink"), VIS_TALKING_BLINK);
-		obs_property_list_add_int(p, T("Vis.SilentBlink"), VIS_SILENT_BLINK);
+		layer_key(key, sizeof(key), i, "vis_talk");
+		p = obs_properties_add_list(g, key, T("Layer.VisTalk"), OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
+		obs_property_list_add_int(p, T("VisTalk.Always"), VIS_TALK_ALWAYS);
+		obs_property_list_add_int(p, T("VisTalk.Talking"), VIS_TALK_SPEAKING);
+		obs_property_list_add_int(p, T("VisTalk.Silent"), VIS_TALK_SILENT);
+		obs_property_list_add_int(p, T("VisTalk.Hidden"), VIS_TALK_HIDDEN);
+
+		layer_key(key, sizeof(key), i, "vis_blink");
+		p = obs_properties_add_list(g, key, T("Layer.VisBlink"), OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
+		obs_property_list_add_int(p, T("VisBlink.Always"), VIS_BLINK_ALWAYS);
+		obs_property_list_add_int(p, T("VisBlink.Open"), VIS_BLINK_OPEN);
+		obs_property_list_add_int(p, T("VisBlink.Closed"), VIS_BLINK_CLOSED);
 
 		layer_key(key, sizeof(key), i, "drag");
 		obs_properties_add_float_slider(g, key, T("Layer.Drag"), 0.0, 30.0, 0.5);
@@ -1198,8 +1247,10 @@ static void pngtuber_defaults(obs_data_t *settings)
 		obs_data_set_default_int(settings, key, 0);
 		layer_key(key, sizeof(key), i, "z");
 		obs_data_set_default_int(settings, key, i);
-		layer_key(key, sizeof(key), i, "vis");
-		obs_data_set_default_int(settings, key, VIS_ALWAYS);
+		layer_key(key, sizeof(key), i, "vis_talk");
+		obs_data_set_default_int(settings, key, VIS_TALK_ALWAYS);
+		layer_key(key, sizeof(key), i, "vis_blink");
+		obs_data_set_default_int(settings, key, VIS_BLINK_ALWAYS);
 		layer_key(key, sizeof(key), i, "rmin");
 		obs_data_set_default_double(settings, key, -180.0);
 		layer_key(key, sizeof(key), i, "rmax");
