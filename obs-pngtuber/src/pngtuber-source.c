@@ -1082,13 +1082,90 @@ static bool on_center_pivot_clicked(obs_properties_t *props, obs_property_t *pro
 	return true;
 }
 
+static const char *path_basename(const char *path)
+{
+	if (!path || !*path)
+		return "";
+	const char *slash = strrchr(path, '/');
+	const char *bslash = strrchr(path, '\\');
+	const char *p = slash;
+	if (!p || (bslash && bslash > p))
+		p = bslash;
+	return p ? (p + 1) : path;
+}
+
+static void format_layer_label(char *buf, size_t size, int idx, const char *path)
+{
+	const char *base = path_basename(path);
+	if (base && *base)
+		snprintf(buf, size, "%s %d (%s)", T("Layer"), idx + 1, base);
+	else
+		snprintf(buf, size, "%s %d", T("Layer"), idx + 1);
+}
+
+static void fill_parent_list(obs_property_t *p, int self_idx, const char *const paths[MAX_LAYERS])
+{
+	char label[320];
+	obs_property_list_clear(p);
+	obs_property_list_add_int(p, T("None"), 0);
+	for (int j = 0; j < MAX_LAYERS; j++) {
+		if (j == self_idx)
+			continue;
+		format_layer_label(label, sizeof(label), j, paths[j]);
+		obs_property_list_add_int(p, label, j + 1);
+	}
+}
+
+static bool on_layer_file_modified(obs_properties_t *props, obs_property_t *property, obs_data_t *settings)
+{
+	if (!props || !property || !settings)
+		return false;
+
+	const char *name = obs_property_name(property);
+	if (!name || strncmp(name, "layer", 5) != 0)
+		return false;
+
+	int idx = atoi(name + 5) - 1;
+	if (idx < 0 || idx >= MAX_LAYERS)
+		return false;
+
+	char key[64], label[320];
+	layer_key(key, sizeof(key), idx, NULL);
+	obs_property_t *grp = obs_properties_get(props, key);
+	if (!grp)
+		return false;
+
+	const char *new_path = obs_data_get_string(settings, name);
+	format_layer_label(label, sizeof(label), idx, new_path);
+
+	const char *old_desc = obs_property_description(grp);
+	if (old_desc && strcmp(old_desc, label) == 0)
+		return false;
+
+	obs_property_set_description(grp, label);
+
+	const char *paths[MAX_LAYERS] = {0};
+	for (int j = 0; j < MAX_LAYERS; j++) {
+		layer_key(key, sizeof(key), j, "file");
+		paths[j] = obs_data_get_string(settings, key);
+	}
+	for (int j = 0; j < MAX_LAYERS; j++) {
+		layer_key(key, sizeof(key), j, "parent");
+		obs_property_t *plist = obs_properties_get(props, key);
+		if (plist)
+			fill_parent_list(plist, j, paths);
+	}
+
+	return true;
+}
+
 static obs_properties_t *pngtuber_properties(void *data)
 {
 	struct pngtuber *ctx = data;
 	obs_properties_t *props = obs_properties_create();
 	obs_property_t *p;
 	char key[64];
-	char label[64];
+	char label[320];
 
 	/* --- Аудіо --- */
 	p = obs_properties_add_list(props, "mic_source", T("MicSource"), OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_STRING);
@@ -1135,6 +1212,15 @@ static obs_properties_t *pngtuber_properties(void *data)
 	obs_property_int_set_suffix(p, " px");
 
 	/* --- Шари --- */
+	obs_data_t *cur_settings = (ctx && ctx->source) ? obs_source_get_settings(ctx->source) : NULL;
+	const char *paths[MAX_LAYERS] = {0};
+	if (cur_settings) {
+		for (int i = 0; i < MAX_LAYERS; i++) {
+			layer_key(key, sizeof(key), i, "file");
+			paths[i] = obs_data_get_string(cur_settings, key);
+		}
+	}
+
 	struct dstr filter = {0};
 	dstr_copy(&filter, T("ImageFiles"));
 	dstr_cat(&filter, " (*.png *.jpg *.jpeg *.gif *.bmp *.tga *.webp);;");
@@ -1145,17 +1231,12 @@ static obs_properties_t *pngtuber_properties(void *data)
 		obs_properties_t *g = obs_properties_create();
 
 		layer_key(key, sizeof(key), i, "file");
-		obs_properties_add_path(g, key, T("Layer.File"), OBS_PATH_FILE, filter.array, NULL);
+		p = obs_properties_add_path(g, key, T("Layer.File"), OBS_PATH_FILE, filter.array, NULL);
+		obs_property_set_modified_callback(p, on_layer_file_modified);
 
 		layer_key(key, sizeof(key), i, "parent");
 		p = obs_properties_add_list(g, key, T("Layer.Parent"), OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
-		obs_property_list_add_int(p, T("None"), 0);
-		for (int j = 0; j < MAX_LAYERS; j++) {
-			if (j == i)
-				continue;
-			snprintf(label, sizeof(label), "%s %d", T("Layer"), j + 1);
-			obs_property_list_add_int(p, label, j + 1);
-		}
+		fill_parent_list(p, i, paths);
 
 		layer_key(key, sizeof(key), i, "x");
 		p = obs_properties_add_int(g, key, T("Layer.X"), -8192, 8192, 1);
@@ -1217,10 +1298,12 @@ static obs_properties_t *pngtuber_properties(void *data)
 		obs_property_float_set_suffix(p, " °");
 
 		layer_key(key, sizeof(key), i, NULL);
-		snprintf(label, sizeof(label), "%s %d", T("Layer"), i + 1);
+		format_layer_label(label, sizeof(label), i, paths[i]);
 		obs_properties_add_group(props, key, label, OBS_GROUP_CHECKABLE, g);
 	}
 
+	if (cur_settings)
+		obs_data_release(cur_settings);
 	dstr_free(&filter);
 	return props;
 }
