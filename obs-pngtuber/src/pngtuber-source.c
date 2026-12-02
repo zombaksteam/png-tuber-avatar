@@ -610,12 +610,9 @@ static void step_physics(struct pngtuber *ctx, bool advance_sim)
 				oy = l->y_amp * (float)sin(TWO_PI * l->y_freq * ctx->time);
 
 			struct xform2d parent_xf = {1.0f, 0.0f, 0.0f, 1.0f, 0.0f, ctx->bounce_y};
-			bool pvis = true;
 			int p = l->parent;
-			if (p >= 0 && !(cyclic && k == n - 1) && done[p]) {
+			if (p >= 0 && !(cyclic && k == n - 1) && done[p])
 				parent_xf = child_space[p];
-				pvis = ctx->layer_visible[p];
-			}
 
 			/* Цільова позиція точки опори (wob) у світі */
 			float lx = l->x + ox + l->pivot_x;
@@ -700,7 +697,7 @@ static void step_physics(struct pngtuber *ctx, bool advance_sim)
 			vec4_set(&ctx->world_draw_mat[idx].z, 0.0f, 0.0f, 1.0f, 0.0f);
 			vec4_set(&ctx->world_draw_mat[idx].t, draw_xf.tx, draw_xf.ty, 0.0f, 1.0f);
 
-			ctx->layer_visible[idx] = pvis && layer_visible_self(ctx, l);
+			ctx->layer_visible[idx] = layer_visible_self(ctx, l);
 			done[idx] = true;
 		}
 	}
