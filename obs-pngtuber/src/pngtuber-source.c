@@ -21,7 +21,7 @@
 #include <string.h>
 #include <stdio.h>
 
-#define PNGTUBER_VERSION "1.0.0"
+#define PNGTUBER_VERSION "1.0.1"
 #define PNGTUBER_URL "https://github.com/zombaksteam/png-tuber-avatar"
 
 const char *const pngtuber_version = PNGTUBER_VERSION;
@@ -176,7 +176,8 @@ static void audio_capture_cb(void *param, obs_source_t *source, const struct aud
 
 	float max_rms = 0.0f;
 	if (!muted && audio && audio->frames > 0) {
-		size_t channels = audio_output_get_channels(obs_get_audio());
+		audio_t *ao = obs_get_audio();
+		size_t channels = ao ? audio_output_get_channels(ao) : 0;
 		for (size_t c = 0; c < channels && c < MAX_AV_PLANES; c++) {
 			const float *samples = (const float *)audio->data[c];
 			if (!samples)
@@ -243,6 +244,8 @@ static void try_bind_mic_locked(struct pngtuber *ctx)
 
 static void set_mic_name(struct pngtuber *ctx, const char *name)
 {
+	if (!name)
+		name = "";
 	AcquireSRWLockExclusive(&ctx->bind_lock);
 	if (!ctx->mic_name || strcmp(ctx->mic_name, name) != 0) {
 		unbind_mic_locked(ctx);
@@ -322,8 +325,18 @@ static void pngtuber_update(void *data, obs_data_t *settings)
 	}
 
 	obs_enter_graphics();
-	ctx->width = (uint32_t)obs_data_get_int(settings, "width");
-	ctx->height = (uint32_t)obs_data_get_int(settings, "height");
+	long long w_in = obs_data_get_int(settings, "width");
+	long long h_in = obs_data_get_int(settings, "height");
+	if (w_in < 16)
+		w_in = 16;
+	if (w_in > 8192)
+		w_in = 8192;
+	if (h_in < 16)
+		h_in = 16;
+	if (h_in > 8192)
+		h_in = 8192;
+	ctx->width = (uint32_t)w_in;
+	ctx->height = (uint32_t)h_in;
 	ctx->show_meter = obs_data_get_bool(settings, "show_meter");
 
 	for (int i = 0; i < MAX_LAYERS; i++) {
@@ -487,6 +500,7 @@ static void *pngtuber_create(obs_data_t *settings, obs_source_t *source)
 	ctx->source = source;
 	InitializeSRWLock(&ctx->bind_lock);
 	InitializeSRWLock(&ctx->peak_lock);
+	ctx->blink_chance = 20;
 	ctx->sim_accum = SIM_TICK_SEC;
 	ctx->rng_state = (uint32_t)(GetTickCount64() ^ (uintptr_t)ctx);
 	if (ctx->rng_state == 0)
@@ -679,10 +693,15 @@ static void step_physics(struct pngtuber *ctx, bool advance_sim)
 
 				float target_rad = target_deg * DEG_TO_RAD;
 				float diff = target_rad - l->sim_rot_rad;
-				while (diff > M_PI_F)
-					diff -= (float)TWO_PI;
-				while (diff < -M_PI_F)
-					diff += (float)TWO_PI;
+				if (!isfinite(diff)) {
+					diff = 0.0f;
+					l->sim_rot_rad = 0.0f;
+				} else {
+					diff = fmodf(diff + M_PI_F, (float)TWO_PI);
+					if (diff < 0.0f)
+						diff += (float)TWO_PI;
+					diff -= M_PI_F;
+				}
 				l->sim_rot_rad += diff * 0.25f;
 
 				/* Squash (stretch у PNGTuber-Plus) */
@@ -732,6 +751,11 @@ static void step_physics(struct pngtuber *ctx, bool advance_sim)
 static void pngtuber_tick(void *data, float seconds)
 {
 	struct pngtuber *ctx = data;
+
+	if (!isfinite(seconds) || seconds < 0.0f)
+		seconds = 0.0f;
+	if (seconds > 0.5f)
+		seconds = 0.5f;
 
 	ctx->time += seconds;
 	/* щоб sin() не втрачав точність за дуже довгий ефір */
@@ -799,7 +823,7 @@ static void pngtuber_tick(void *data, float seconds)
 				ctx->blink_tick = (int)cooldown_ticks + 1;
 		}
 
-		if ((float)ctx->blink_tick > cooldown_ticks) {
+		if ((float)ctx->blink_tick > cooldown_ticks && ctx->blink_chance > 0) {
 			uint32_t x = ctx->rng_state;
 			x ^= x << 13;
 			x ^= x >> 17;
@@ -905,7 +929,9 @@ static void render_debug(struct pngtuber *ctx, const struct vec2 *world_pivot, c
 			 int count)
 {
 	gs_effect_t *solid = obs_get_base_effect(OBS_EFFECT_SOLID);
-	gs_eparam_t *color = gs_effect_get_param_by_name(solid, "color");
+	gs_eparam_t *color = solid ? gs_effect_get_param_by_name(solid, "color") : NULL;
+	if (!solid || !color)
+		return;
 
 	/* результат у текстурі має бути premultiplied alpha */
 	gs_blend_state_push();
@@ -966,7 +992,9 @@ static void draw_contents(struct pngtuber *ctx)
 	}
 
 	gs_effect_t *effect = obs_get_base_effect(OBS_EFFECT_DEFAULT);
-	gs_eparam_t *image = gs_effect_get_param_by_name(effect, "image");
+	gs_eparam_t *image = effect ? gs_effect_get_param_by_name(effect, "image") : NULL;
+	if (!effect || !image)
+		return;
 
 	const bool prev_srgb = gs_framebuffer_srgb_enabled();
 	gs_enable_framebuffer_srgb(true);
@@ -1004,8 +1032,11 @@ static void pngtuber_render(void *data, gs_effect_t *unused)
 	if (!w || !h)
 		return;
 
-	if (!ctx->texrender)
+	if (!ctx->texrender) {
 		ctx->texrender = gs_texrender_create(GS_RGBA, GS_ZS_NONE);
+		if (!ctx->texrender)
+			return;
+	}
 
 	/* 1) Малюємо аватар у текстуру розміром з полотно — так нічого
 	 *    не вилазить за межі джерела (червону рамку в OBS). */
@@ -1026,7 +1057,9 @@ static void pngtuber_render(void *data, gs_effect_t *unused)
 		return;
 
 	gs_effect_t *effect = obs_get_base_effect(OBS_EFFECT_DEFAULT);
-	gs_eparam_t *image = gs_effect_get_param_by_name(effect, "image");
+	gs_eparam_t *image = effect ? gs_effect_get_param_by_name(effect, "image") : NULL;
+	if (!effect || !image)
+		return;
 
 	const bool prev_srgb = gs_framebuffer_srgb_enabled();
 	gs_enable_framebuffer_srgb(true);
@@ -1505,9 +1538,17 @@ static bool on_import_clicked(obs_properties_t *props, obs_property_t *property,
 		return false;
 	}
 
+	__int64 total_len = -1;
+	if (_fseeki64(in, 0, SEEK_END) == 0) {
+		total_len = _ftelli64(in);
+		if (_fseeki64(in, 0, SEEK_SET) != 0)
+			total_len = -1;
+	}
+
 	uint32_t magic = 0, ver = 0, json_len = 0, file_count = 0;
-	if (fread(&magic, 4, 1, in) != 1 || fread(&ver, 4, 1, in) != 1 || magic != PTUB_MAGIC ||
-	    ver != PTUB_VERSION || fread(&json_len, 4, 1, in) != 1 || json_len > PTUB_MAX_JSON) {
+	if (total_len < 16 || fread(&magic, 4, 1, in) != 1 || fread(&ver, 4, 1, in) != 1 || magic != PTUB_MAGIC ||
+	    ver != PTUB_VERSION || fread(&json_len, 4, 1, in) != 1 || json_len > PTUB_MAX_JSON ||
+	    (uint64_t)json_len > (uint64_t)(total_len - 12)) {
 		fclose(in);
 		show_msg_utf8(T("Import.Error"), MB_OK | MB_ICONERROR);
 		return false;
@@ -1553,7 +1594,13 @@ static bool on_import_clicked(obs_properties_t *props, obs_property_t *property,
 	dstr_printf(&dir, "%s/%s_%08llx", avatars_root, pkg_clean, (unsigned long long)GetTickCount64());
 	bfree(avatars_root);
 	dstr_replace(&dir, "\\", "/");
-	os_mkdirs(dir.array);
+	if (os_mkdirs(dir.array) == MKDIR_ERROR) {
+		dstr_free(&dir);
+		obs_data_release(imp);
+		fclose(in);
+		show_msg_utf8(T("Import.Error"), MB_OK | MB_ICONERROR);
+		return false;
+	}
 
 	bool ok = true;
 	char used_names[MAX_LAYERS][260] = {0};
@@ -1571,6 +1618,11 @@ static bool on_import_clicked(obs_properties_t *props, obs_property_t *property,
 
 		char raw_name[513];
 		if (fread(raw_name, 1, nlen, in) != nlen || fread(&dlen, 8, 1, in) != 1 || dlen > PTUB_MAX_FILE) {
+			ok = false;
+			break;
+		}
+		__int64 cur_pos = _ftelli64(in);
+		if (cur_pos < 0 || cur_pos > total_len || dlen > (uint64_t)(total_len - cur_pos)) {
 			ok = false;
 			break;
 		}
