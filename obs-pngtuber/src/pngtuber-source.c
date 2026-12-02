@@ -1388,6 +1388,7 @@ static bool on_export_clicked(obs_properties_t *props, obs_property_t *property,
 	obs_data_t *clean = obs_data_create();
 	obs_data_apply(clean, settings);
 	obs_data_erase(clean, "mic_source");
+	obs_data_erase(clean, "author_info");
 
 	struct {
 		int32_t idx;
@@ -1631,6 +1632,7 @@ static obs_properties_t *pngtuber_properties(void *data)
 	/* --- Імпорт / Експорт --- */
 	obs_properties_add_button2(props, "import_avatar", T("ImportAvatar"), on_import_clicked, NULL);
 	obs_properties_add_button2(props, "export_avatar", T("ExportAvatar"), on_export_clicked, NULL);
+	obs_properties_add_text(props, "author_info", T("AuthorLabel"), OBS_TEXT_INFO);
 
 	/* --- Аудіо --- */
 	p = obs_properties_add_list(props, "mic_source", T("MicSource"), OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_STRING);
@@ -1784,6 +1786,9 @@ static void pngtuber_defaults(obs_data_t *settings)
 {
 	char key[64];
 
+	obs_data_set_default_string(
+		settings, "author_info",
+		"<a href=\"https://github.com/zombaksteam/png-tuber-avatar\">https://github.com/zombaksteam/png-tuber-avatar</a>");
 	obs_data_set_default_string(settings, "mic_source", "");
 	obs_data_set_default_double(settings, "volume_limit", 0.015);
 	obs_data_set_default_double(settings, "sense_limit", 0.75);

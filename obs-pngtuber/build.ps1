@@ -1,4 +1,4 @@
-﻿# Збирає obs-pngtuber.dll і (опційно) встановлює в OBS.
+# Збирає obs-pngtuber.dll і (опційно) встановлює в OBS.
 #   .\build.ps1                 - тільки зібрати
 #   .\build.ps1 -Install        - зібрати і скопіювати в OBS (OBS має бути закритий)
 #   .\build.ps1 -ObsDir "D:\OBS" -Install
