@@ -29,6 +29,9 @@
 #define T(s) obs_module_text(s)
 #define LOG(level, fmt, ...) blog(level, "[pngtuber] " fmt, ##__VA_ARGS__)
 
+#define TWO_PI 6.283185307179586
+#define DEG_TO_RAD 0.017453292519943295f
+
 enum layer_visibility {
 	VIS_HIDDEN = 0,
 	VIS_ALWAYS = 1,
@@ -46,11 +49,14 @@ struct layer {
 
 	int parent; /* -1 = немає, інакше індекс 0..MAX_LAYERS-1 */
 	float x, y;
+	float pivot_x, pivot_y;
 	int z;
 	int visibility;
 
 	float x_freq, x_amp;
 	float y_freq, y_amp;
+	float rot;
+	float rot_freq, rot_amp;
 };
 
 struct pngtuber {
@@ -273,6 +279,10 @@ static void pngtuber_update(void *data, obs_data_t *settings)
 		l->x = (float)obs_data_get_int(settings, key);
 		layer_key(key, sizeof(key), i, "y");
 		l->y = (float)obs_data_get_int(settings, key);
+		layer_key(key, sizeof(key), i, "px");
+		l->pivot_x = (float)obs_data_get_int(settings, key);
+		layer_key(key, sizeof(key), i, "py");
+		l->pivot_y = (float)obs_data_get_int(settings, key);
 		layer_key(key, sizeof(key), i, "z");
 		l->z = (int)obs_data_get_int(settings, key);
 		layer_key(key, sizeof(key), i, "vis");
@@ -286,6 +296,12 @@ static void pngtuber_update(void *data, obs_data_t *settings)
 		l->y_freq = (float)obs_data_get_double(settings, key);
 		layer_key(key, sizeof(key), i, "yamp");
 		l->y_amp = (float)obs_data_get_double(settings, key);
+		layer_key(key, sizeof(key), i, "rot");
+		l->rot = (float)obs_data_get_double(settings, key);
+		layer_key(key, sizeof(key), i, "rfreq");
+		l->rot_freq = (float)obs_data_get_double(settings, key);
+		layer_key(key, sizeof(key), i, "ramp");
+		l->rot_amp = (float)obs_data_get_double(settings, key);
 	}
 
 	float lo = (float)obs_data_get_double(settings, "threshold_low");
@@ -475,13 +491,12 @@ static bool layer_visible_self(const struct pngtuber *ctx, const struct layer *l
 	}
 }
 
-#define TWO_PI 6.283185307179586
-
-/* Обчислює світову позицію шару (з урахуванням батьків) та видимість.
- * Дочірній шар: позиція відносно батька, рухається разом з ним
- * і ховається, якщо прихований батько. */
-static void resolve_layers(const struct pngtuber *ctx, struct vec2 *pos, bool *visible)
+/* Обчислює світову точку опори, кут повороту (рад) та видимість шару.
+ * Дочірній шар: позиція і поворот задаються відносно батька, рухається
+ * й обертається разом з ним та ховається, якщо прихований батько. */
+static void resolve_layers(const struct pngtuber *ctx, struct vec2 *world_pivot, float *world_angle, bool *visible)
 {
+	struct vec2 world_origin[MAX_LAYERS];
 	bool done[MAX_LAYERS] = {0};
 
 	for (int i = 0; i < MAX_LAYERS; i++) {
@@ -511,17 +526,36 @@ static void resolve_layers(const struct pngtuber *ctx, struct vec2 *pos, bool *v
 			if (l->y_amp != 0.0f && l->y_freq != 0.0f)
 				oy = l->y_amp * (float)sin(TWO_PI * l->y_freq * ctx->time);
 
-			float px = 0.0f, py = 0.0f;
+			float rot_deg = l->rot;
+			if (l->rot_amp != 0.0f && l->rot_freq != 0.0f)
+				rot_deg += l->rot_amp * (float)sin(TWO_PI * l->rot_freq * ctx->time);
+			float local_angle = rot_deg * DEG_TO_RAD;
+
+			float p_ox = 0.0f, p_oy = 0.0f, p_ang = 0.0f;
 			bool pvis = true;
 			int p = l->parent;
 			if (p >= 0 && !(cyclic && k == n - 1) && done[p]) {
-				px = pos[p].x;
-				py = pos[p].y;
+				p_ox = world_origin[p].x;
+				p_oy = world_origin[p].y;
+				p_ang = world_angle[p];
 				pvis = visible[p];
 			}
 
-			pos[idx].x = px + l->x + ox;
-			pos[idx].y = py + l->y + oy;
+			/* Позиція точки опори в координатах батька */
+			float lx = l->x + ox + l->pivot_x;
+			float ly = l->y + oy + l->pivot_y;
+			float cp = cosf(p_ang), sp = sinf(p_ang);
+			world_pivot[idx].x = p_ox + lx * cp - ly * sp;
+			world_pivot[idx].y = p_oy + lx * sp + ly * cp;
+
+			float wang = p_ang + local_angle;
+			world_angle[idx] = wang;
+
+			/* Повернений верхній-лівий кут шару для його дочірніх елементів */
+			float cw = cosf(wang), sw = sinf(wang);
+			world_origin[idx].x = world_pivot[idx].x - (l->pivot_x * cw - l->pivot_y * sw);
+			world_origin[idx].y = world_pivot[idx].y - (l->pivot_x * sw + l->pivot_y * cw);
+
 			visible[idx] = pvis && layer_visible_self(ctx, l);
 			done[idx] = true;
 		}
@@ -550,27 +584,83 @@ static float db_to_meter_x(float db, float width)
 	return t * width;
 }
 
-static void render_meter(struct pngtuber *ctx)
+static void draw_digit_3x5(gs_effect_t *solid, gs_eparam_t *color, float x, float y, int digit, float scale,
+			   uint32_t rgba)
+{
+	static const uint8_t font[10][5] = {
+		{7, 5, 5, 5, 7}, /* 0 */
+		{2, 6, 2, 2, 7}, /* 1 */
+		{7, 1, 7, 4, 7}, /* 2 */
+		{7, 1, 7, 1, 7}, /* 3 */
+		{5, 5, 7, 1, 1}, /* 4 */
+		{7, 4, 7, 1, 7}, /* 5 */
+		{7, 4, 7, 5, 7}, /* 6 */
+		{7, 1, 1, 1, 1}, /* 7 */
+		{7, 5, 7, 5, 7}, /* 8 */
+		{7, 5, 7, 1, 7}, /* 9 */
+	};
+	if (digit < 0 || digit > 9)
+		return;
+	for (int row = 0; row < 5; row++) {
+		for (int col = 0; col < 3; col++) {
+			if (font[digit][row] & (1 << (2 - col)))
+				draw_rect(solid, color, x + col * scale, y + row * scale, scale, scale, rgba);
+		}
+	}
+}
+
+static void draw_pivot_marker(gs_effect_t *solid, gs_eparam_t *color, float x, float y, int layer_num)
+{
+	/* Чорна обводка + червоний хрестик + білий центр */
+	draw_rect(solid, color, x - 7.0f, y - 2.0f, 14.0f, 4.0f, 0xFF000000);
+	draw_rect(solid, color, x - 2.0f, y - 7.0f, 4.0f, 14.0f, 0xFF000000);
+	draw_rect(solid, color, x - 6.0f, y - 1.0f, 12.0f, 2.0f, 0xFF2020FF);
+	draw_rect(solid, color, x - 1.0f, y - 6.0f, 2.0f, 12.0f, 0xFF2020FF);
+	draw_rect(solid, color, x - 1.0f, y - 1.0f, 2.0f, 2.0f, 0xFFFFFFFF);
+
+	/* Підпис номера шару поруч (1..15) */
+	float lx = x + 7.0f, ly = y + 5.0f;
+	float s = 2.0f;
+	if (layer_num >= 10) {
+		draw_rect(solid, color, lx - 2.0f, ly - 2.0f, 18.0f, 14.0f, 0xC0000000);
+		draw_digit_3x5(solid, color, lx, ly, layer_num / 10, s, 0xFFFFFFFF);
+		draw_digit_3x5(solid, color, lx + 8.0f, ly, layer_num % 10, s, 0xFFFFFFFF);
+	} else {
+		draw_rect(solid, color, lx - 2.0f, ly - 2.0f, 10.0f, 14.0f, 0xC0000000);
+		draw_digit_3x5(solid, color, lx, ly, layer_num, s, 0xFFFFFFFF);
+	}
+}
+
+static void render_debug(struct pngtuber *ctx, const struct vec2 *world_pivot, const bool *visible, const int *order,
+			 int count)
 {
 	gs_effect_t *solid = obs_get_base_effect(OBS_EFFECT_SOLID);
 	gs_eparam_t *color = gs_effect_get_param_by_name(solid, "color");
-
-	float w = (float)ctx->width - 20.0f;
-	if (w < 50.0f)
-		return;
-	float x0 = 10.0f, y0 = 10.0f, h = 16.0f;
 
 	/* результат у текстурі має бути premultiplied alpha */
 	gs_blend_state_push();
 	gs_blend_function_separate(GS_BLEND_SRCALPHA, GS_BLEND_INVSRCALPHA, GS_BLEND_ONE, GS_BLEND_INVSRCALPHA);
 
-	/* кольори у форматі 0xAABBGGRR */
-	draw_rect(solid, color, x0 - 2, y0 - 2, w + 4, h + 4, 0xC0000000);
-	float lw = db_to_meter_x(ctx->level_db, w);
-	if (lw >= 1.0f)
-		draw_rect(solid, color, x0, y0, lw, h, ctx->talking ? 0xFF30D030 : 0xFF808080);
-	draw_rect(solid, color, x0 + db_to_meter_x(ctx->low_db, w) - 1, y0 - 2, 2, h + 4, 0xFF00D0FF);
-	draw_rect(solid, color, x0 + db_to_meter_x(ctx->high_db, w) - 1, y0 - 2, 2, h + 4, 0xFF3030FF);
+	float w = (float)ctx->width - 20.0f;
+	if (w >= 50.0f) {
+		float x0 = 10.0f, y0 = 10.0f, h = 16.0f;
+
+		/* кольори у форматі 0xAABBGGRR */
+		draw_rect(solid, color, x0 - 2, y0 - 2, w + 4, h + 4, 0xC0000000);
+		float lw = db_to_meter_x(ctx->level_db, w);
+		if (lw >= 1.0f)
+			draw_rect(solid, color, x0, y0, lw, h, ctx->talking ? 0xFF30D030 : 0xFF808080);
+		draw_rect(solid, color, x0 + db_to_meter_x(ctx->low_db, w) - 1, y0 - 2, 2, h + 4, 0xFF00D0FF);
+		draw_rect(solid, color, x0 + db_to_meter_x(ctx->high_db, w) - 1, y0 - 2, 2, h + 4, 0xFF3030FF);
+	}
+
+	/* Хрестики точок опори для видимих шарів (малюємо поверх спрайтів у порядку Z) */
+	for (int k = 0; k < count; k++) {
+		int idx = order[k];
+		if (!visible[idx])
+			continue;
+		draw_pivot_marker(solid, color, world_pivot[idx].x, world_pivot[idx].y, idx + 1);
+	}
 
 	gs_blend_state_pop();
 }
@@ -578,9 +668,10 @@ static void render_meter(struct pngtuber *ctx)
 /* Малює всі шари в поточну ціль рендеру (координати полотна) */
 static void draw_contents(struct pngtuber *ctx)
 {
-	struct vec2 pos[MAX_LAYERS];
+	struct vec2 world_pivot[MAX_LAYERS];
+	float world_angle[MAX_LAYERS];
 	bool visible[MAX_LAYERS];
-	resolve_layers(ctx, pos, visible);
+	resolve_layers(ctx, world_pivot, world_angle, visible);
 
 	/* Сортування за Z (стабільне: при рівних Z — за номером шару) */
 	int order[MAX_LAYERS];
@@ -607,14 +698,18 @@ static void draw_contents(struct pngtuber *ctx)
 	gs_blend_function(GS_BLEND_ONE, GS_BLEND_INVSRCALPHA);
 
 	for (int k = 0; k < count; k++) {
-		const struct layer *l = &ctx->layers[order[k]];
+		int idx = order[k];
+		const struct layer *l = &ctx->layers[idx];
 		gs_texture_t *tex = l->image.image3.image2.image.texture;
 		if (!tex)
 			continue;
 
 		gs_effect_set_texture_srgb(image, tex);
 		gs_matrix_push();
-		gs_matrix_translate3f(pos[order[k]].x, pos[order[k]].y, 0.0f);
+		gs_matrix_translate3f(world_pivot[idx].x, world_pivot[idx].y, 0.0f);
+		if (world_angle[idx] != 0.0f)
+			gs_matrix_rotaa4f(0.0f, 0.0f, 1.0f, world_angle[idx]);
+		gs_matrix_translate3f(-l->pivot_x, -l->pivot_y, 0.0f);
 		while (gs_effect_loop(effect, "Draw"))
 			gs_draw_sprite(tex, 0, l->image.image3.image2.image.cx, l->image.image3.image2.image.cy);
 		gs_matrix_pop();
@@ -624,7 +719,7 @@ static void draw_contents(struct pngtuber *ctx)
 	gs_enable_framebuffer_srgb(prev_srgb);
 
 	if (ctx->show_meter)
-		render_meter(ctx);
+		render_debug(ctx, world_pivot, visible, order, count);
 }
 
 static void pngtuber_render(void *data, gs_effect_t *unused)
@@ -779,6 +874,12 @@ static obs_properties_t *pngtuber_properties(void *data)
 		layer_key(key, sizeof(key), i, "y");
 		p = obs_properties_add_int(g, key, T("Layer.Y"), -8192, 8192, 1);
 		obs_property_int_set_suffix(p, " px");
+		layer_key(key, sizeof(key), i, "px");
+		p = obs_properties_add_int(g, key, T("Layer.PivotX"), -8192, 8192, 1);
+		obs_property_int_set_suffix(p, " px");
+		layer_key(key, sizeof(key), i, "py");
+		p = obs_properties_add_int(g, key, T("Layer.PivotY"), -8192, 8192, 1);
+		obs_property_int_set_suffix(p, " px");
 		layer_key(key, sizeof(key), i, "z");
 		obs_properties_add_int(g, key, T("Layer.Z"), -100, 100, 1);
 
@@ -803,6 +904,16 @@ static obs_properties_t *pngtuber_properties(void *data)
 		layer_key(key, sizeof(key), i, "yamp");
 		p = obs_properties_add_float_slider(g, key, T("Layer.YAmp"), 0.0, 100.0, 0.5);
 		obs_property_float_set_suffix(p, " px");
+
+		layer_key(key, sizeof(key), i, "rot");
+		p = obs_properties_add_float_slider(g, key, T("Layer.Rot"), -180.0, 180.0, 0.5);
+		obs_property_float_set_suffix(p, " °");
+		layer_key(key, sizeof(key), i, "rfreq");
+		p = obs_properties_add_float_slider(g, key, T("Layer.RotFreq"), 0.0, 5.0, 0.01);
+		obs_property_float_set_suffix(p, " Hz");
+		layer_key(key, sizeof(key), i, "ramp");
+		p = obs_properties_add_float_slider(g, key, T("Layer.RotAmp"), 0.0, 180.0, 0.5);
+		obs_property_float_set_suffix(p, " °");
 
 		layer_key(key, sizeof(key), i, NULL);
 		snprintf(label, sizeof(label), "%s %d", T("Layer"), i + 1);
