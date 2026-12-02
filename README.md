@@ -1,39 +1,69 @@
 # obs-pngtuber
 
-Простий PNGTuber-аватар, вбудований в OBS як джерело (один DLL).
+A lightweight native PNGTuber avatar source plugin for OBS Studio (Windows 10/11 x64, single DLL), inspired by [PNGTuber-Plus](https://github.com/kaiakairos/PNGTuber-Plus).
 
-## Збірка / встановлення
+## Installation (Prebuilt Release)
 
-Потрібні: Visual Studio Build Tools 2022 (C++), git. Заголовки OBS лежать у `..\obs-studio` (тег 32.2.2,
-не входить у репозиторій). Після свіжого клону скачати їх (з кореня репозиторію):
+1. Download the release archive (`obs-pngtuber-*.zip`) from **Releases**.
+2. Close OBS Studio completely.
+3. Extract the contents of the archive directly into your OBS Studio installation directory (e.g. `C:\Program Files\obs-studio\` or your portable OBS folder), merging the `obs-plugins` and `data` folders:
+   - `obs-plugins\64bit\obs-pngtuber.dll`
+   - `data\obs-plugins\obs-pngtuber\locale\*.ini`
+4. Launch OBS Studio.
+5. In any scene, click **+** under **Sources** → select **PNGTuber Avatar**.
 
-```powershell
-git clone --depth 1 --branch 32.2.2 --filter=blob:none --sparse https://github.com/obsproject/obs-studio.git obs-studio
-git -C obs-studio sparse-checkout set libobs
-```
+> Tested on OBS Studio 32.2.2 (64-bit Windows).
 
-```powershell
-# OBS має бути закритий
-powershell -ExecutionPolicy Bypass -File .\build.ps1 -Install
-```
+## Features & Usage
 
-Скрипт генерує `obs.lib` прямо з `bin\64bit\obs.dll`, компілює `obs-pngtuber.dll` і копіює:
-- `obs-plugins\64bit\obs-pngtuber.dll`
-- `data\obs-plugins\obs-pngtuber\locale\*.ini`
+Open **Properties** on your **PNGTuber Avatar** source:
 
-> Після оновлення OBS до нової мажорної версії плагін варто перезібрати
-> (і оновити `..\obs-studio` до відповідного тегу).
+### Import / Export
+- **Export avatar (.pngtube)...** — saves all avatar settings and sprite images into a single portable `.pngtube` package (local microphone source and machine-specific paths are omitted).
+- **Import avatar (.pngtube)...** — restores all settings and extracts sprites into OBS plugin config storage (`plugin_config\obs-pngtuber\avatars\...`), keeping your current microphone selection intact.
 
-## Використання
+### Voice Activation & Debug View
+Uses the two-stage activation algorithm from PNGTuber-Plus:
+- **Audio source (microphone)** — any OBS audio source (e.g. `Mic/Aux`). Automatically rebinds if recreated.
+- **Volume threshold (green bar)** (`0.000` – `0.200`, default `0.015`) — RMS microphone level required to trigger voice activation.
+- **Sensitivity threshold (blue bar)** (`0.00` – `1.00`, default `0.75`) — decay threshold controlling how fast talking stops during pauses (higher = faster mouth close between words).
+- **Debug view (level meter & pivot points)** — draws the blue Sensitivity bar (top), green Volume bar (bottom), and red crosshairs with layer numbers at each visible layer's pivot point. Turn off before going live.
 
-Сцена → **+** → **PNGTuber Аватар**.
+### Blinking, Bounce & Canvas
+- **Blink chance (1 in N)** (`1` – `300`, default `20`) & **Blink speed** (`0` – `20`, default `8`) — fixed 60 Hz blink clock matching PNGTuber-Plus.
+- **Bounce force** (`0` – `500`, default `250`) & **Bounce gravity** (`0` – `3000`, default `1000`) — vertical jump on speech start.
+- **Canvas width / height** — clips all avatar rendering cleanly inside the source bounding box.
 
-- **Аудіоджерело** — будь-яке джерело OBS зі звуком (Mic/Aux тощо).
-- **Верхній поріг** — рівень, вище якого починається "розмова".
-- **Нижній поріг** — розмова закінчується, коли рівень нижче за нього довше ніж **час утримання**.
-- **Індикатор рівня** — смужка зверху: сірий/зелений рівень, жовта риска = нижній поріг, червона = верхній. Вмикайте лише на час налаштування.
-- **Шар N** (галочка = шар увімкнено):
-  - X/Y — лівий верхній кут спрайта на полотні; для дочірнього шару — відносно батька.
-  - Дочірній шар рухається разом з батьком і ховається, якщо батько прихований.
-  - Z-Index — більший малюється поверх.
-  - Рух: `offset = amplitude * sin(2π * frequency * t)`, частота в Гц (коливань за секунду).
+### Layers (up to 15)
+Each layer can be toggled via its checkbox and configured independently:
+- **Sprite file** — PNG, JPG, GIF, BMP, TGA, or WEBP. Layer titles and `Parent layer` dropdowns dynamically display the selected filename.
+- **Parent layer** — child layers inherit movement, rotation, and squash from their parent, while visibility remains independent.
+- **Position X / Y** & **Pivot X / Y** — position (relative to parent if linked) and rotation/squash origin; includes a **Center pivot on sprite** button.
+- **Z-Index** — draw order (higher draws on top).
+- **Voice visibility** (`Always`, `Only while talking`, `Only while not talking`, `Hidden`) & **Blink visibility** (`Always`, `Only when eyes open`, `Only when eyes closed`) — combine freely.
+- **Motion & Physics** — **Drag** (`0` – `30`), **Ignore bounce velocity**, **X/Y frequency & amplitude** (sine wobble in Hz / px), **Rotational drag** (`-100` – `100`), **Squash** (`-30` – `30`), and **Rotation limit min / max** (`-180°` – `180°`).
+- **Copy settings to / Copy settings to selected layer** — duplicates all parameters from the current layer to another layer (preserving the target's sprite file if one is already set).
+
+## Building from Source
+
+Requirements: Visual Studio Build Tools 2022 (C++ Desktop workload + Windows SDK), `git`, and an installed/portable OBS Studio (`bin\64bit\obs.dll`).
+
+1. Clone OBS Studio headers (`libobs` only) into `obs-studio` inside the repository root:
+   ```powershell
+   git clone --depth 1 --branch 32.2.2 --filter=blob:none --sparse https://github.com/obsproject/obs-studio.git obs-studio
+   git -C obs-studio sparse-checkout set libobs
+   ```
+2. Build (outputs `obs-pngtuber\build\obs-pngtuber.dll` and populates `dist\` ready for release archiving):
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File .\obs-pngtuber\build.ps1
+   ```
+3. Build and install directly into OBS (close OBS first):
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File .\obs-pngtuber\build.ps1 -Install
+   ```
+   Or specify a custom OBS directory:
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File .\obs-pngtuber\build.ps1 -ObsDir "C:\Program Files\obs-studio" -Install
+   ```
+
+> `build.ps1` generates `obs.lib` directly from `bin\64bit\obs.dll`, so building full OBS Studio is not required. Rebuild the plugin after major OBS Studio upgrades (and update `obs-studio` to the matching tag).

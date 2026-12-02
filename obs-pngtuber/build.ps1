@@ -1,4 +1,4 @@
-# Збирає obs-pngtuber.dll і (опційно) встановлює в OBS.
+﻿# Збирає obs-pngtuber.dll і (опційно) встановлює в OBS.
 #   .\build.ps1                 - тільки зібрати
 #   .\build.ps1 -Install        - зібрати і скопіювати в OBS (OBS має бути закритий)
 #   .\build.ps1 -ObsDir "D:\OBS" -Install
@@ -52,6 +52,16 @@ cl /nologo /O2 /MD /W3 /utf-8 /std:c11 /D_CRT_SECURE_NO_WARNINGS /I"$PSScriptRoo
 Invoke-Bat $cmd
 if ($LASTEXITCODE -ne 0) { throw "Збірка не вдалася" }
 Write-Host "OK: $build\obs-pngtuber.dll" -ForegroundColor Green
+
+# Оновлюємо папку dist/ для релізу (готові файли зі структурою папок OBS)
+$distDir = Join-Path (Split-Path $PSScriptRoot -Parent) "dist"
+if (Test-Path $distDir) { Remove-Item $distDir -Recurse -Force }
+$distPluginDir = Join-Path $distDir "obs-plugins\64bit"
+$distDataDir = Join-Path $distDir "data\obs-plugins\obs-pngtuber"
+New-Item -ItemType Directory -Force $distPluginDir, $distDataDir | Out-Null
+Copy-Item (Join-Path $build "obs-pngtuber.dll") $distPluginDir -Force
+Copy-Item (Join-Path $PSScriptRoot "data\*") $distDataDir -Recurse -Force
+Write-Host "Dist updated: $distDir" -ForegroundColor Green
 
 if ($Install) {
     if (Get-Process obs64 -ErrorAction SilentlyContinue) { throw "Закрийте OBS перед встановленням." }
