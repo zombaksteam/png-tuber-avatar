@@ -11,10 +11,12 @@
 
 #include <obs-module.h>
 #include <graphics/image-file.h>
+#include <graphics/matrix4.h>
 #include <util/dstr.h>
 #include <util/platform.h>
 
 #include <math.h>
+#include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
 
@@ -113,7 +115,7 @@ struct pngtuber {
 	float sim_accum;
 
 	struct vec2 world_pivot[MAX_LAYERS];
-	float world_angle[MAX_LAYERS];
+	struct matrix4 world_draw_mat[MAX_LAYERS];
 	bool layer_visible[MAX_LAYERS];
 
 	bool blinking;
@@ -487,8 +489,26 @@ static bool layer_visible_self(const struct pngtuber *ctx, const struct layer *l
 	}
 }
 
+struct xform2d {
+	float a, b, c, d, tx, ty;
+};
+
+static struct xform2d xform2d_mul(struct xform2d m1, struct xform2d m2)
+{
+	struct xform2d out = {
+		m1.a * m2.a + m1.c * m2.b,
+		m1.b * m2.a + m1.d * m2.b,
+		m1.a * m2.c + m1.c * m2.d,
+		m1.b * m2.c + m1.d * m2.d,
+		m1.a * m2.tx + m1.c * m2.ty + m1.tx,
+		m1.b * m2.tx + m1.d * m2.ty + m1.ty,
+	};
+	return out;
+}
+
 /* Один крок фізики (60 Гц, як у PNGTuber-Plus):
- * підскок при початку розмови, інерційний drag і rotationalDrag. */
+ * підскок при початку розмови, інерційний drag, rotationalDrag та squash
+ * з повним успадкуванням матриці (позиція + поворот + масштаб) від батька. */
 static void step_physics(struct pngtuber *ctx, bool advance_sim)
 {
 	float bounce_change = 0.0f;
@@ -509,7 +529,7 @@ static void step_physics(struct pngtuber *ctx, bool advance_sim)
 		bounce_change = prev_bounce - ctx->bounce_y;
 	}
 
-	struct vec2 world_origin[MAX_LAYERS];
+	struct xform2d child_space[MAX_LAYERS];
 	bool done[MAX_LAYERS] = {0};
 
 	for (int i = 0; i < MAX_LAYERS; i++) {
@@ -539,22 +559,19 @@ static void step_physics(struct pngtuber *ctx, bool advance_sim)
 			if (l->y_amp != 0.0f && l->y_freq != 0.0f)
 				oy = l->y_amp * (float)sin(TWO_PI * l->y_freq * ctx->time);
 
-			float p_ox = 0.0f, p_oy = ctx->bounce_y, p_ang = 0.0f;
+			struct xform2d parent_xf = {1.0f, 0.0f, 0.0f, 1.0f, 0.0f, ctx->bounce_y};
 			bool pvis = true;
 			int p = l->parent;
 			if (p >= 0 && !(cyclic && k == n - 1) && done[p]) {
-				p_ox = world_origin[p].x;
-				p_oy = world_origin[p].y;
-				p_ang = ctx->world_angle[p];
+				parent_xf = child_space[p];
 				pvis = ctx->layer_visible[p];
 			}
 
 			/* Цільова позиція точки опори (wob) у світі */
 			float lx = l->x + ox + l->pivot_x;
 			float ly = l->y + oy + l->pivot_y;
-			float cp = cosf(p_ang), sp = sinf(p_ang);
-			float target_px = p_ox + lx * cp - ly * sp;
-			float target_py = p_oy + lx * sp + ly * cp;
+			float target_px = parent_xf.a * lx + parent_xf.c * ly + parent_xf.tx;
+			float target_py = parent_xf.b * lx + parent_xf.d * ly + parent_xf.ty;
 
 			if (!l->sim_init) {
 				l->sim_drag_x = target_px;
@@ -610,12 +627,28 @@ static void step_physics(struct pngtuber *ctx, bool advance_sim)
 			ctx->world_pivot[idx].x = l->sim_drag_x;
 			ctx->world_pivot[idx].y = l->sim_drag_y;
 
-			float wang = p_ang + l->sim_rot_rad;
-			ctx->world_angle[idx] = wang;
+			/* DragOrigin у світі: успадковує поворот/масштаб батька, але позиція = sim_drag */
+			struct xform2d drag_xf = {
+				parent_xf.a, parent_xf.b, parent_xf.c, parent_xf.d, l->sim_drag_x, l->sim_drag_y,
+			};
+			float cw = cosf(l->sim_rot_rad), sw = sinf(l->sim_rot_rad);
+			struct xform2d local_rs = {
+				cw * l->sim_scale_x,
+				sw * l->sim_scale_x,
+				-sw * l->sim_scale_y,
+				cw * l->sim_scale_y,
+				0.0f,
+				0.0f,
+			};
+			struct xform2d sprite_xf = xform2d_mul(drag_xf, local_rs);
+			struct xform2d t_inv = {1.0f, 0.0f, 0.0f, 1.0f, -l->pivot_x, -l->pivot_y};
+			struct xform2d draw_xf = xform2d_mul(sprite_xf, t_inv);
 
-			float cw = cosf(wang), sw = sinf(wang);
-			world_origin[idx].x = l->sim_drag_x - (l->pivot_x * cw - l->pivot_y * sw);
-			world_origin[idx].y = l->sim_drag_y - (l->pivot_x * sw + l->pivot_y * cw);
+			child_space[idx] = draw_xf;
+			vec4_set(&ctx->world_draw_mat[idx].x, draw_xf.a, draw_xf.b, 0.0f, 0.0f);
+			vec4_set(&ctx->world_draw_mat[idx].y, draw_xf.c, draw_xf.d, 0.0f, 0.0f);
+			vec4_set(&ctx->world_draw_mat[idx].z, 0.0f, 0.0f, 1.0f, 0.0f);
+			vec4_set(&ctx->world_draw_mat[idx].t, draw_xf.tx, draw_xf.ty, 0.0f, 1.0f);
 
 			ctx->layer_visible[idx] = pvis && layer_visible_self(ctx, l);
 			done[idx] = true;
@@ -715,19 +748,24 @@ static void pngtuber_tick(void *data, float seconds)
 		}
 	}
 
-	/* Фізика руху і повороту на фіксованих 60 Гц */
-	ctx->sim_accum += seconds;
-	if (ctx->sim_accum > 0.25f)
-		ctx->sim_accum = 0.25f;
-
-	bool stepped = false;
-	while (ctx->sim_accum >= SIM_TICK_SEC) {
-		ctx->sim_accum -= SIM_TICK_SEC;
+	/* Фізика руху і повороту на фіксованих 60 Гц (без джиттеру при 60 FPS OBS) */
+	if (seconds >= 0.014f && seconds <= 0.019f) {
+		ctx->sim_accum = 0.0f;
 		step_physics(ctx, true);
-		stepped = true;
+	} else {
+		ctx->sim_accum += seconds;
+		if (ctx->sim_accum > 0.25f)
+			ctx->sim_accum = 0.25f;
+
+		bool stepped = false;
+		while (ctx->sim_accum >= SIM_TICK_SEC) {
+			ctx->sim_accum -= SIM_TICK_SEC;
+			step_physics(ctx, true);
+			stepped = true;
+		}
+		if (!stepped)
+			step_physics(ctx, false);
 	}
-	if (!stepped)
-		step_physics(ctx, false);
 }
 
 static void draw_rect(gs_effect_t *solid, gs_eparam_t *color_param, float x, float y, float w, float h, uint32_t rgba)
@@ -869,12 +907,7 @@ static void draw_contents(struct pngtuber *ctx)
 
 		gs_effect_set_texture_srgb(image, tex);
 		gs_matrix_push();
-		gs_matrix_translate3f(ctx->world_pivot[idx].x, ctx->world_pivot[idx].y, 0.0f);
-		if (ctx->world_angle[idx] != 0.0f)
-			gs_matrix_rotaa4f(0.0f, 0.0f, 1.0f, ctx->world_angle[idx]);
-		if (l->sim_scale_x != 1.0f || l->sim_scale_y != 1.0f)
-			gs_matrix_scale3f(l->sim_scale_x, l->sim_scale_y, 1.0f);
-		gs_matrix_translate3f(-l->pivot_x, -l->pivot_y, 0.0f);
+		gs_matrix_mul(&ctx->world_draw_mat[idx]);
 		while (gs_effect_loop(effect, "Draw"))
 			gs_draw_sprite(tex, 0, l->image.image3.image2.image.cx, l->image.image3.image2.image.cy);
 		gs_matrix_pop();
@@ -956,6 +989,44 @@ static bool enum_audio_sources(void *param, obs_source_t *src)
 	obs_property_list_add_string(e->list, name, name);
 	if (e->current && strcmp(e->current, name) == 0)
 		e->current_found = true;
+	return true;
+}
+
+static bool on_center_pivot_clicked(obs_properties_t *props, obs_property_t *property, void *data)
+{
+	UNUSED_PARAMETER(props);
+	struct pngtuber *ctx = data;
+	if (!ctx || !property)
+		return false;
+
+	const char *name = obs_property_name(property);
+	if (!name || strncmp(name, "layer", 5) != 0)
+		return false;
+
+	int idx = atoi(name + 5) - 1;
+	if (idx < 0 || idx >= MAX_LAYERS)
+		return false;
+
+	obs_enter_graphics();
+	const struct layer *l = &ctx->layers[idx];
+	uint32_t cx = l->image_loaded ? l->image.image3.image2.image.cx : 0;
+	uint32_t cy = l->image_loaded ? l->image.image3.image2.image.cy : 0;
+	obs_leave_graphics();
+
+	if (cx == 0 || cy == 0)
+		return false;
+
+	char key_px[64], key_py[64];
+	layer_key(key_px, sizeof(key_px), idx, "px");
+	layer_key(key_py, sizeof(key_py), idx, "py");
+
+	obs_data_t *settings = obs_source_get_settings(ctx->source);
+	if (settings) {
+		obs_data_set_int(settings, key_px, (long long)(cx / 2));
+		obs_data_set_int(settings, key_py, (long long)(cy / 2));
+		obs_source_update(ctx->source, settings);
+		obs_data_release(settings);
+	}
 	return true;
 }
 
@@ -1051,6 +1122,8 @@ static obs_properties_t *pngtuber_properties(void *data)
 		layer_key(key, sizeof(key), i, "py");
 		p = obs_properties_add_int(g, key, T("Layer.PivotY"), -8192, 8192, 1);
 		obs_property_int_set_suffix(p, " px");
+		layer_key(key, sizeof(key), i, "center_pivot");
+		obs_properties_add_button2(g, key, T("Layer.CenterPivot"), on_center_pivot_clicked, NULL);
 		layer_key(key, sizeof(key), i, "z");
 		obs_properties_add_int(g, key, T("Layer.Z"), -100, 100, 1);
 
