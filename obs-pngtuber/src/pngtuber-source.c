@@ -22,6 +22,9 @@
 #define METER_MIN_DB -60.0f
 #define LEVEL_DECAY_DB_PER_SEC 40.0f
 #define REBIND_INTERVAL_SEC 1.0f
+#define BLINK_TICK_SEC (1.0f / 60.0f)
+#define BLINK_DURATION_TICKS 12
+#define BLINK_COOLDOWN_BASE_TICKS 420.0f
 
 #define T(s) obs_module_text(s)
 #define LOG(level, fmt, ...) blog(level, "[pngtuber] " fmt, ##__VA_ARGS__)
@@ -31,6 +34,8 @@ enum layer_visibility {
 	VIS_ALWAYS = 1,
 	VIS_TALKING = 2,
 	VIS_SILENT = 3,
+	VIS_TALKING_BLINK = 4,
+	VIS_SILENT_BLINK = 5,
 };
 
 struct layer {
@@ -72,11 +77,19 @@ struct pngtuber {
 	float low_db, high_db;
 	float hold_sec;
 
+	int blink_chance; /* 1..300: шанс 1 з N за тік (60 Гц) */
+	int blink_speed;  /* 0..20: як у PNGTuber-Plus */
+
 	/* Стан (тільки графічний/tick потік) */
 	float level_db;
 	bool talking;
 	float hold_left;
 	double time;
+
+	bool blinking;
+	int blink_tick;
+	float blink_accum;
+	uint32_t rng_state;
 };
 
 /* ------------------------------------------------------------------------- */
@@ -285,6 +298,20 @@ static void pngtuber_update(void *data, obs_data_t *settings)
 	ctx->low_db = lo;
 	ctx->high_db = hi;
 	ctx->hold_sec = (float)obs_data_get_int(settings, "hold_ms") / 1000.0f;
+
+	int bc = (int)obs_data_get_int(settings, "blink_chance");
+	if (bc < 1)
+		bc = 1;
+	if (bc > 300)
+		bc = 300;
+	ctx->blink_chance = bc;
+
+	int bs = (int)obs_data_get_int(settings, "blink_speed");
+	if (bs < 0)
+		bs = 0;
+	if (bs > 20)
+		bs = 20;
+	ctx->blink_speed = bs;
 	obs_leave_graphics();
 
 	set_mic_name(ctx, obs_data_get_string(settings, "mic_source"));
@@ -297,6 +324,9 @@ static void *pngtuber_create(obs_data_t *settings, obs_source_t *source)
 	InitializeSRWLock(&ctx->bind_lock);
 	InitializeSRWLock(&ctx->peak_lock);
 	ctx->level_db = -100.0f;
+	ctx->rng_state = (uint32_t)(GetTickCount64() ^ (uintptr_t)ctx);
+	if (ctx->rng_state == 0)
+		ctx->rng_state = 0x12345678u;
 	for (int i = 0; i < MAX_LAYERS; i++)
 		ctx->layers[i].parent = -1;
 
@@ -385,6 +415,44 @@ static void pngtuber_tick(void *data, float seconds)
 				ctx->talking = false;
 		}
 	}
+
+	/* Годинник кліпання очей (фіксовані 60 Гц, як у PNGTuber-Plus) */
+	ctx->blink_accum += seconds;
+	if (ctx->blink_accum > 0.25f)
+		ctx->blink_accum = 0.25f;
+
+	float cooldown_ticks = ctx->blink_speed > 0
+				       ? BLINK_COOLDOWN_BASE_TICKS / (float)ctx->blink_speed
+				       : 0.0f;
+
+	while (ctx->blink_accum >= BLINK_TICK_SEC) {
+		ctx->blink_accum -= BLINK_TICK_SEC;
+		ctx->blink_tick++;
+
+		if (ctx->blink_tick == 0) {
+			ctx->blinking = false;
+			/* xorshift32: шанс 25% на швидке повторне кліпання */
+			uint32_t x = ctx->rng_state;
+			x ^= x << 13;
+			x ^= x >> 17;
+			x ^= x << 5;
+			ctx->rng_state = x;
+			if ((x & 3u) == 0u)
+				ctx->blink_tick = (int)cooldown_ticks + 1;
+		}
+
+		if ((float)ctx->blink_tick > cooldown_ticks) {
+			uint32_t x = ctx->rng_state;
+			x ^= x << 13;
+			x ^= x >> 17;
+			x ^= x << 5;
+			ctx->rng_state = x;
+			if ((x % (uint32_t)ctx->blink_chance) == 0u) {
+				ctx->blinking = true;
+				ctx->blink_tick = -BLINK_DURATION_TICKS;
+			}
+		}
+	}
 }
 
 static bool layer_visible_self(const struct pngtuber *ctx, const struct layer *l)
@@ -395,9 +463,13 @@ static bool layer_visible_self(const struct pngtuber *ctx, const struct layer *l
 	case VIS_ALWAYS:
 		return true;
 	case VIS_TALKING:
-		return ctx->talking;
+		return ctx->talking && !ctx->blinking;
 	case VIS_SILENT:
-		return !ctx->talking;
+		return !ctx->talking && !ctx->blinking;
+	case VIS_TALKING_BLINK:
+		return ctx->talking && ctx->blinking;
+	case VIS_SILENT_BLINK:
+		return !ctx->talking && ctx->blinking;
 	default:
 		return false;
 	}
@@ -666,6 +738,12 @@ static obs_properties_t *pngtuber_properties(void *data)
 
 	obs_properties_add_bool(props, "show_meter", T("ShowMeter"));
 
+	p = obs_properties_add_int_slider(props, "blink_chance", T("BlinkChance"), 1, 300, 1);
+	obs_property_set_long_description(p, T("BlinkChance.Description"));
+
+	p = obs_properties_add_int_slider(props, "blink_speed", T("BlinkSpeed"), 0, 20, 1);
+	obs_property_set_long_description(p, T("BlinkSpeed.Description"));
+
 	/* --- Полотно --- */
 	p = obs_properties_add_int(props, "width", T("Width"), 16, 8192, 1);
 	obs_property_int_set_suffix(p, " px");
@@ -710,6 +788,8 @@ static obs_properties_t *pngtuber_properties(void *data)
 		obs_property_list_add_int(p, T("Vis.Always"), VIS_ALWAYS);
 		obs_property_list_add_int(p, T("Vis.Talking"), VIS_TALKING);
 		obs_property_list_add_int(p, T("Vis.Silent"), VIS_SILENT);
+		obs_property_list_add_int(p, T("Vis.TalkingBlink"), VIS_TALKING_BLINK);
+		obs_property_list_add_int(p, T("Vis.SilentBlink"), VIS_SILENT_BLINK);
 
 		layer_key(key, sizeof(key), i, "xfreq");
 		p = obs_properties_add_float_slider(g, key, T("Layer.XFreq"), 0.0, 5.0, 0.01);
@@ -742,6 +822,8 @@ static void pngtuber_defaults(obs_data_t *settings)
 	obs_data_set_default_double(settings, "threshold_high", -30.0);
 	obs_data_set_default_int(settings, "hold_ms", 200);
 	obs_data_set_default_bool(settings, "show_meter", false);
+	obs_data_set_default_int(settings, "blink_chance", 20);
+	obs_data_set_default_int(settings, "blink_speed", 8);
 	obs_data_set_default_int(settings, "width", 800);
 	obs_data_set_default_int(settings, "height", 800);
 
