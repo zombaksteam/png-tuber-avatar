@@ -1,6 +1,6 @@
 # obs-pngtuber
 
-A lightweight native PNGTuber avatar source plugin for OBS Studio (Windows 10/11 x64, single DLL), inspired by [PNGTuber-Plus](https://github.com/kaiakairos/PNGTuber-Plus).
+A lightweight native PNGTuber avatar source plugin for OBS Studio (Windows 10/11 x64, single DLL), inspired by PNGTuber-Plus.
 
 ## Installation (Prebuilt Release)
 
