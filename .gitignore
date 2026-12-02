@@ -1,0 +1,63 @@
+# --- Зовнішні залежності -------------------------------------------------
+# Клон obs-studio (лише заголовки libobs) — окремий git-репозиторій,
+# скачується командою з README.
+/obs-studio/
+
+# Тимчасовий файл, лишився з першого налаштування
+/obs_exports.txt
+
+# --- Артефакти збірки ----------------------------------------------------
+build/
+out/
+[Bb]in/
+[Oo]bj/
+[Dd]ebug/
+[Rr]elease/
+x64/
+*.dll
+*.lib
+*.exp
+*.obj
+*.o
+*.pdb
+*.ilk
+*.idb
+*.ipdb
+*.iobj
+*.pch
+*.res
+*.tlog
+*.log
+_step.bat
+obs.def
+
+# --- CMake (на майбутнє) -------------------------------------------------
+CMakeCache.txt
+CMakeFiles/
+CMakeUserPresets.json
+cmake_install.cmake
+compile_commands.json
+
+# --- IDE / редактори ------------------------------------------------------
+.vs/
+.vscode/*
+!.vscode/settings.json
+!.vscode/tasks.json
+!.vscode/launch.json
+!.vscode/extensions.json
+.idea/
+*.suo
+*.user
+*.userosscache
+*.sln.docstates
+*.VC.db
+*.VC.opendb
+*.swp
+*~
+
+# --- Windows -------------------------------------------------------------
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+*.lnk
