@@ -36,7 +36,7 @@ Uses the two-stage activation algorithm from PNGTuber-Plus:
 - **Debug view (level meter & pivot points)** — draws the blue Sensitivity bar (top), green Volume bar (bottom), and red crosshairs with layer numbers at each visible layer's pivot point. Turn off before going live.
 
 ### Blinking, Bounce & Canvas
-- **Blink chance (1 in N)** (`1` – `300`, default `20`) & **Blink speed** (`0` – `20`, default `8`) — fixed 60 Hz blink clock matching PNGTuber-Plus.
+- **Blink chance (1 in N)** (`1` – `300`, default `200`) & **Blink speed** (`0` – `20`, default `1`) — fixed 60 Hz blink clock matching PNGTuber-Plus.
 - **Bounce force** (`0` – `500`, default `250`) & **Bounce gravity** (`0` – `3000`, default `1000`) — vertical jump on speech start.
 - **Canvas width / height** — clips all avatar rendering cleanly inside the source bounding box.
 

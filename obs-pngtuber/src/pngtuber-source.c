@@ -21,7 +21,7 @@
 #include <string.h>
 #include <stdio.h>
 
-#define PNGTUBER_VERSION "1.0.1"
+#define PNGTUBER_VERSION "1.0.2"
 #define PNGTUBER_URL "https://github.com/zombaksteam/png-tuber-avatar"
 
 const char *const pngtuber_version = PNGTUBER_VERSION;
@@ -500,7 +500,7 @@ static void *pngtuber_create(obs_data_t *settings, obs_source_t *source)
 	ctx->source = source;
 	InitializeSRWLock(&ctx->bind_lock);
 	InitializeSRWLock(&ctx->peak_lock);
-	ctx->blink_chance = 20;
+	ctx->blink_chance = 200;
 	ctx->sim_accum = SIM_TICK_SEC;
 	ctx->rng_state = (uint32_t)(GetTickCount64() ^ (uintptr_t)ctx);
 	if (ctx->rng_state == 0)
@@ -1870,8 +1870,8 @@ static void pngtuber_defaults(obs_data_t *settings)
 	obs_data_set_default_double(settings, "volume_limit", 0.015);
 	obs_data_set_default_double(settings, "sense_limit", 0.75);
 	obs_data_set_default_bool(settings, "show_meter", false);
-	obs_data_set_default_int(settings, "blink_chance", 20);
-	obs_data_set_default_int(settings, "blink_speed", 8);
+	obs_data_set_default_int(settings, "blink_chance", 200);
+	obs_data_set_default_int(settings, "blink_speed", 1);
 	obs_data_set_default_int(settings, "bounce", 250);
 	obs_data_set_default_int(settings, "gravity", 1000);
 	obs_data_set_default_int(settings, "width", 800);
