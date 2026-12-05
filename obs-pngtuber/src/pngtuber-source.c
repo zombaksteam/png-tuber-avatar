@@ -21,7 +21,7 @@
 #include <string.h>
 #include <stdio.h>
 
-#define PNGTUBER_VERSION "1.0.3"
+#define PNGTUBER_VERSION "1.0.4"
 #define PNGTUBER_URL "https://github.com/zombaksteam/png-tuber-avatar"
 
 const char *const pngtuber_version = PNGTUBER_VERSION;
