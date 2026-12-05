@@ -28,7 +28,9 @@ const char *const pngtuber_version = PNGTUBER_VERSION;
 
 #define MAX_LAYERS 15
 #define VOLUME_MAX 0.2f
-#define VOLUME_DECAY_TAU_SEC 0.05f
+#define SPECTRUM_FFT_BINS 256
+#define SPECTRUM_FFT_SIZE 512
+#define AUDIO_SILENCE_TIMEOUT_NS 100000000ULL
 #define REBIND_INTERVAL_SEC 1.0f
 #define BLINK_TICK_SEC (1.0f / 60.0f)
 #define BLINK_DURATION_TICKS 12
@@ -124,7 +126,14 @@ struct pngtuber {
 	float rebind_timer;
 
 	SRWLOCK peak_lock;
-	float rms_since_tick; /* лінійне RMS з аудіопотоку */
+	float spectrum_vol;
+	uint64_t last_audio_ns;
+
+	/* Стан 512-точкового FFT (використовується в audio_capture_cb, скидається після unbind) */
+	float hann_win[SPECTRUM_FFT_SIZE];
+	float fft_buf_l[SPECTRUM_FFT_SIZE * 2];
+	float fft_buf_r[SPECTRUM_FFT_SIZE * 2];
+	int fft_pos;
 
 	float volume_limit; /* 0..0.2: поріг активації голосу (зелена шкала) */
 	float sense_limit;  /* 0..1.0: поріг спаду чутливості (блакитна шкала) */
@@ -169,33 +178,161 @@ static void layer_key(char *buf, size_t size, int i, const char *field)
 /* ------------------------------------------------------------------------- */
 /* Аудіо                                                                     */
 
+static void smb_fft(float *buf, int n, int sign)
+{
+	int log_n = 0;
+	for (int tmp = n; tmp > 1; tmp >>= 1)
+		log_n++;
+
+	for (int i = 2; i < 2 * n - 2; i += 2) {
+		int j = 0;
+		for (int bitm = 2; bitm < 2 * n; bitm <<= 1) {
+			if (i & bitm)
+				j++;
+			j <<= 1;
+		}
+		if (i < j) {
+			float t0 = buf[i];
+			float t1 = buf[i + 1];
+			buf[i] = buf[j];
+			buf[i + 1] = buf[j + 1];
+			buf[j] = t0;
+			buf[j + 1] = t1;
+		}
+	}
+
+	for (int k = 0, le = 2; k < log_n; k++) {
+		le <<= 1;
+		int le2 = le >> 1;
+		float ur = 1.0f;
+		float ui = 0.0f;
+		float arg = M_PI_F / (float)(le2 >> 1);
+		float wr = cosf(arg);
+		float wi = (float)sign * sinf(arg);
+
+		for (int j = 0; j < le2; j += 2) {
+			for (int i = j; i < 2 * n; i += le) {
+				float *p1r = buf + i;
+				float *p1i = p1r + 1;
+				float *p2r = p1r + le2;
+				float *p2i = p2r + 1;
+
+				float tr = *p2r * ur - *p2i * ui;
+				float ti = *p2r * ui + *p2i * ur;
+				*p2r = *p1r - tr;
+				*p2i = *p1i - ti;
+				*p1r += tr;
+				*p1i += ti;
+			}
+			float tr = ur * wr - ui * wi;
+			ui = ur * wi + ui * wr;
+			ur = tr;
+		}
+	}
+}
+
 static void audio_capture_cb(void *param, obs_source_t *source, const struct audio_data *audio, bool muted)
 {
 	struct pngtuber *ctx = param;
 	UNUSED_PARAMETER(source);
 
-	float max_rms = 0.0f;
-	if (!muted && audio && audio->frames > 0) {
-		audio_t *ao = obs_get_audio();
-		size_t channels = ao ? audio_output_get_channels(ao) : 0;
-		for (size_t c = 0; c < channels && c < MAX_AV_PLANES; c++) {
-			const float *samples = (const float *)audio->data[c];
-			if (!samples)
-				continue;
-			double sum_sq = 0.0;
-			for (uint32_t i = 0; i < audio->frames; i++) {
-				double s = (double)samples[i];
-				sum_sq += s * s;
+	if (muted || !audio || audio->frames == 0) {
+		ctx->fft_pos = 0;
+		AcquireSRWLockExclusive(&ctx->peak_lock);
+		ctx->spectrum_vol = 0.0f;
+		ctx->last_audio_ns = os_gettime_ns();
+		ReleaseSRWLockExclusive(&ctx->peak_lock);
+		return;
+	}
+
+	audio_t *ao = obs_get_audio();
+	size_t channels = ao ? audio_output_get_channels(ao) : 0;
+	uint32_t sample_rate = ao ? audio_output_get_sample_rate(ao) : 48000;
+	if (sample_rate == 0)
+		sample_rate = 48000;
+
+	const float *ch_l = (channels >= 1) ? (const float *)audio->data[0] : NULL;
+	const float *ch_r = (channels >= 2 && audio->data[1]) ? (const float *)audio->data[1] : ch_l;
+	if (!ch_l) {
+		ctx->fft_pos = 0;
+		AcquireSRWLockExclusive(&ctx->peak_lock);
+		ctx->spectrum_vol = 0.0f;
+		ctx->last_audio_ns = os_gettime_ns();
+		ReleaseSRWLockExclusive(&ctx->peak_lock);
+		return;
+	}
+
+	float latest_vol = 0.0f;
+	bool has_vol = false;
+	uint32_t offset = 0;
+
+	while (offset < audio->frames) {
+		int to_fill = SPECTRUM_FFT_SIZE - ctx->fft_pos;
+		uint32_t remain = audio->frames - offset;
+		if ((uint32_t)to_fill > remain)
+			to_fill = (int)remain;
+
+		for (int i = 0; i < to_fill; i++) {
+			int pos = ctx->fft_pos + i;
+			float w = ctx->hann_win[pos];
+			ctx->fft_buf_l[pos * 2] = w * ch_l[offset + (uint32_t)i];
+			ctx->fft_buf_l[pos * 2 + 1] = 0.0f;
+			if (ch_r != ch_l) {
+				ctx->fft_buf_r[pos * 2] = w * ch_r[offset + (uint32_t)i];
+				ctx->fft_buf_r[pos * 2 + 1] = 0.0f;
 			}
-			float rms = (float)sqrt(sum_sq / (double)audio->frames);
-			if (rms > max_rms)
-				max_rms = rms;
+		}
+
+		ctx->fft_pos += to_fill;
+		offset += (uint32_t)to_fill;
+
+		if (ctx->fft_pos == SPECTRUM_FFT_SIZE) {
+			smb_fft(ctx->fft_buf_l, SPECTRUM_FFT_SIZE, -1);
+			if (ch_r != ch_l)
+				smb_fft(ctx->fft_buf_r, SPECTRUM_FFT_SIZE, -1);
+
+			float nyquist = (float)sample_rate * 0.5f;
+			int begin_pos = (int)(20.0f * (float)SPECTRUM_FFT_BINS / nyquist);
+			int end_pos = (int)(20000.0f * (float)SPECTRUM_FFT_BINS / nyquist);
+			if (begin_pos < 0)
+				begin_pos = 0;
+			if (begin_pos > SPECTRUM_FFT_BINS - 1)
+				begin_pos = SPECTRUM_FFT_BINS - 1;
+			if (end_pos < begin_pos)
+				end_pos = begin_pos;
+			if (end_pos > SPECTRUM_FFT_BINS - 1)
+				end_pos = SPECTRUM_FFT_BINS - 1;
+
+			float max_l = 0.0f;
+			float max_r = 0.0f;
+			for (int k = begin_pos; k <= end_pos; k++) {
+				float rel = ctx->fft_buf_l[k * 2];
+				float iml = ctx->fft_buf_l[k * 2 + 1];
+				float ml = sqrtf(rel * rel + iml * iml) / (float)SPECTRUM_FFT_BINS;
+				if (ml > max_l)
+					max_l = ml;
+
+				if (ch_r != ch_l) {
+					float rer = ctx->fft_buf_r[k * 2];
+					float imr = ctx->fft_buf_r[k * 2 + 1];
+					float mr = sqrtf(rer * rer + imr * imr) / (float)SPECTRUM_FFT_BINS;
+					if (mr > max_r)
+						max_r = mr;
+				}
+			}
+			if (ch_r == ch_l)
+				max_r = max_l;
+
+			latest_vol = sqrtf(max_l * max_l + max_r * max_r);
+			has_vol = true;
+			ctx->fft_pos = 0;
 		}
 	}
 
 	AcquireSRWLockExclusive(&ctx->peak_lock);
-	if (max_rms > ctx->rms_since_tick)
-		ctx->rms_since_tick = max_rms;
+	ctx->last_audio_ns = os_gettime_ns();
+	if (has_vol)
+		ctx->spectrum_vol = isfinite(latest_vol) ? latest_vol : 0.0f;
 	ReleaseSRWLockExclusive(&ctx->peak_lock);
 }
 
@@ -211,6 +348,12 @@ static void unbind_mic_locked(struct pngtuber *ctx)
 	}
 	obs_weak_source_release(ctx->mic_weak);
 	ctx->mic_weak = NULL;
+
+	ctx->fft_pos = 0;
+	AcquireSRWLockExclusive(&ctx->peak_lock);
+	ctx->spectrum_vol = 0.0f;
+	ctx->last_audio_ns = 0;
+	ReleaseSRWLockExclusive(&ctx->peak_lock);
 }
 
 /* Викликати під bind_lock */
@@ -505,6 +648,9 @@ static void *pngtuber_create(obs_data_t *settings, obs_source_t *source)
 	ctx->rng_state = (uint32_t)(GetTickCount64() ^ (uintptr_t)ctx);
 	if (ctx->rng_state == 0)
 		ctx->rng_state = 0x12345678u;
+	for (int i = 0; i < SPECTRUM_FFT_SIZE; i++) {
+		ctx->hann_win[i] = -0.5f * cosf((float)(TWO_PI * (double)i / (double)SPECTRUM_FFT_SIZE)) + 0.5f;
+	}
 	for (int i = 0; i < MAX_LAYERS; i++)
 		ctx->layers[i].parent = -1;
 
@@ -773,13 +919,15 @@ static void pngtuber_tick(void *data, float seconds)
 	}
 
 	AcquireSRWLockExclusive(&ctx->peak_lock);
-	float rms = ctx->rms_since_tick;
-	ctx->rms_since_tick = 0.0f;
+	float vol = ctx->spectrum_vol;
+	uint64_t last_ns = ctx->last_audio_ns;
 	ReleaseSRWLockExclusive(&ctx->peak_lock);
 
-	/* Нижня шкала (зелена, 0..0.2): швидка реакція, спад ~50 мс як 100 мс буфер */
-	float decayed_vol = ctx->volume * expf(-seconds / VOLUME_DECAY_TAU_SEC);
-	ctx->volume = rms > decayed_vol ? rms : decayed_vol;
+	if (last_ns == 0 || (os_gettime_ns() - last_ns) > AUDIO_SILENCE_TIMEOUT_NS)
+		vol = 0.0f;
+
+	/* Нижня шкала (зелена, 0..0.2): точний спектр як у PNGTuber-Plus */
+	ctx->volume = vol;
 
 	/* Верхня шкала (блакитна, 0..1): точна формула PNGTuber-Plus */
 	float sens_decay = seconds * 2.0f;
