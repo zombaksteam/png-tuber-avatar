@@ -368,6 +368,12 @@ static void try_bind_mic_locked(struct pngtuber *ctx)
 		}
 		obs_weak_source_release(ctx->mic_weak);
 		ctx->mic_weak = NULL;
+
+		ctx->fft_pos = 0;
+		AcquireSRWLockExclusive(&ctx->peak_lock);
+		ctx->spectrum_vol = 0.0f;
+		ctx->last_audio_ns = 0;
+		ReleaseSRWLockExclusive(&ctx->peak_lock);
 	}
 
 	if (!ctx->mic_name || !*ctx->mic_name)
@@ -923,7 +929,8 @@ static void pngtuber_tick(void *data, float seconds)
 	uint64_t last_ns = ctx->last_audio_ns;
 	ReleaseSRWLockExclusive(&ctx->peak_lock);
 
-	if (last_ns == 0 || (os_gettime_ns() - last_ns) > AUDIO_SILENCE_TIMEOUT_NS)
+	uint64_t now_ns = os_gettime_ns();
+	if (last_ns == 0 || (now_ns > last_ns && (now_ns - last_ns) > AUDIO_SILENCE_TIMEOUT_NS))
 		vol = 0.0f;
 
 	/* Нижня шкала (зелена, 0..0.2): точний спектр як у PNGTuber-Plus */
